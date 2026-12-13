@@ -1,0 +1,11 @@
+[Unit]
+Description=Load the git SSH keys; ksshaskpass reads their passphrases from KWallet, unlocked at login
+After=plasma-kwallet-pam.service ssh-agent.socket
+
+[Service]
+Type=oneshot
+Environment=SSH_ASKPASS=/usr/bin/ksshaskpass SSH_ASKPASS_REQUIRE=force
+ExecStart=/usr/bin/ssh-add -q %h/.ssh/id_github %h/.ssh/id_forgejo
+
+[Install]
+WantedBy=graphical-session.target

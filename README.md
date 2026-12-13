@@ -23,7 +23,8 @@ On a server, clone over HTTPS and run `DOTFILES_CONFIG=install.server.conf.yaml 
 | `p10k.zsh`                     | `~/.p10k.zsh`                  | Prompt theme                                                  |
 | `fzf`, `pnpm`, `ng`, `thefuck` | `~/.fzf`, …                    | Per-tool shell init, each skipped if the tool is missing      |
 | `ssh-agent`                    | `~/.ssh-agent`                 | `SSH_AUTH_SOCK` for shells that didn't inherit it             |
-| `environment.d/`, `systemd/`   | `~/.config/environment.d`, …   | `ssh-agent.socket` user unit: session-wide address, 12h keys  |
+| `environment.d/`, `systemd/`   | `~/.config/environment.d`, …   | `ssh-agent.socket` user unit, session-wide address; dispatch timer |
+| `systemd/user/ssh-add-keys.service` | `~/.config/systemd/user/…` | Loads the git keys at login, passphrases from KWallet (unlocked by login) |
 | `tmux.conf`                    | `~/.tmux.conf`                 | tmux with tpm plugins                                         |
 | `nvim/`                        | `~/.config/nvim`               | Neovim, plugins managed by lazy.nvim                          |
 | `vimrc`, `ideavimrc`           | `~/.vimrc`, `~/.ideavimrc`     | Vim and JetBrains IdeaVim                                     |
