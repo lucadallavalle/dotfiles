@@ -25,6 +25,7 @@ Agents run through [ai-code](https://github.com/tninja/ai-code-interface.el); th
 | `SPC j R` | Resume agents in all task workspaces                          |
 | `SPC j p` | Pick an earlier conversation (stops the running agent)        |
 | `SPC j h` | Workspace + agent on the main checkout, for questions         |
+| `SPC j c` | Remove finished dispatched tasks in this repo (see Dispatch)  |
 | `SPC j s` | Scratch agent in `~/scratch`                                  |
 | `SPC j a` | One-off question, no session                                  |
 | `SPC j d` | Toggle the sessions dashboard                                 |
@@ -64,6 +65,20 @@ It leaves alone: splits and extra file windows, any other buffer in a file windo
 4. `SPC j f` in the task workspace.
 
 After a daemon restart the task and home workspaces, agents (with their conversations), trees and dashboard come back by themselves.
+
+## Dispatch
+
+`agentfiles dispatch` starts sessions through `my/agent-task-start`, in `~/.config/agentfiles/config.json`:
+
+```json
+"launch": ["emacsclient", "--eval",
+  "(my/agent-task-start (pop server-eval-args-left) (pop server-eval-args-left) \"auto\")",
+  "{repo}", "/agentfiles:{skill} {args}"]
+```
+
+- Each launch: fetch `origin`, worktree `.worktrees/dispatch-<skill-args>-<time>` detached at `origin/main`, workspace `repo:dispatch-…` created in the background, agent started with the prompt as its first message and `--permission-mode auto` (kept on resume). If the agent isn't up after 3 seconds, all of it is removed and emacsclient exits 1, so the dispatcher retries.
+- Finished dispatched tasks are removed at each launch in that repo and with `SPC j c`: agent exited, or idle with its conversation untouched for 3 hours. Kept when the worktree has uncommitted or unpushed work, or a frame shows its workspace.
+- Timer: `systemd/user/agentfiles-dispatch.{service,timer}`, every 5 minutes; enable with `systemctl --user enable --now agentfiles-dispatch.timer`.
 
 ## Magit and review keys
 
@@ -107,6 +122,8 @@ Keys differ from stock Magit because of evil.
 - **One layout check** (`my/agent--ensure-layout`, see Layout), not one per command. It isn't run on every window change: it would fight Magit, zoom and deliberate splits. A repair is logged because it means something put a panel in a file window: a bug to find.
 - **Zoom ends when the workspace is left.** A workspace left while zoomed on a panel had that panel saved as its file window, locked to it; files then opened in a new frame.
 - **`SPC j f` recognises squash merges**, in the main checkout or its fetched upstream. PRs are squash-merged, so the branch's own commits never reach `main`.
+- **Dispatched worktrees are detached.** `execute-plan` cuts its chunk branches in worktrees of its own, `watch-pr` checks out the PR's branch: a generated branch would never be pushed, only deleted.
+- **REPO and PROMPT go through `server-eval-args-left`**, not into the expression: a quote in a plan's file name can't break or inject elisp.
 - **Folder trust**: Claude Code asks once per repo if the repo root is trusted, since worktrees live inside it.
 
 ## Not yet exercised

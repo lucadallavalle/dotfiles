@@ -1,0 +1,6 @@
+[Unit]
+Description=agentfiles dispatch pass
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agentfiles dispatch

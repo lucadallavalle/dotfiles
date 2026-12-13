@@ -17,6 +17,8 @@
     ~/.ssh-agent: ssh-agent
     ~/.config/environment.d/ssh-agent.conf: environment.d/ssh-agent.conf
     ~/.config/systemd/user/ssh-agent.service.d/lifetime.conf: systemd/user/ssh-agent.service.d/lifetime.conf
+    ~/.config/systemd/user/agentfiles-dispatch.service: systemd/user/agentfiles-dispatch.service
+    ~/.config/systemd/user/agentfiles-dispatch.timer: systemd/user/agentfiles-dispatch.timer
     ~/.thefuck: thefuck
     # Vim
     ~/.vimrc: vimrc
