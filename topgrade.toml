@@ -1,6 +1,5 @@
 [misc]
-disable = ["pip3", "vscode", "vscodium", "emacs", "lensfun", "containers"]
-no_self_update = true
+disable = ["pip3", "vscode", "vscodium", "emacs", "lensfun", "containers", "self_update"]
 
 [linux]
 arch_package_manager = "yay"
