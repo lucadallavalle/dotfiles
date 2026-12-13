@@ -20,8 +20,12 @@
 ;;   SPC j R  resume agents in all task workspaces
 ;;   SPC j p  pick an earlier conversation for this checkout
 ;;   SPC j h  repo home (main checkout, for questions)
+;;   SPC j c  clean up finished dispatched tasks
 ;;   SPC j s  scratch agent     SPC j a  one-off question, no session
 ;;   SPC j d  sessions dashboard  SPC j j  jump to a workspace
+;;
+;; `my/agent-task-start' is the non-interactive start, for agentfiles
+;; dispatch (emacsclient --eval).
 
 (require 'cl-lib)
 (require 'seq)
@@ -111,9 +115,10 @@ This is a local ignore list: it isn't committed, so teammates are unaffected."
         (when changed
           (write-region (point-min) (point-max) exclude nil 'silent))))))
 
-(defun my/agent--create-worktree (root branch start-point)
+(defun my/agent--create-worktree (root branch start-point &optional detach)
   "Create BRANCH from START-POINT in a worktree under ROOT/.worktrees/.
-Reuse BRANCH if it already exists. Return the worktree path."
+Reuse BRANCH if it already exists. With DETACH, BRANCH only names the
+folder: its HEAD is detached at START-POINT. Return the worktree path."
   (let ((default-directory root)
         (path (my/agent--worktree-path root branch)))
     (when (file-exists-p path)
@@ -123,9 +128,12 @@ Reuse BRANCH if it already exists. Return the worktree path."
                        (concat "/" my/agent-worktrees-dir "/")
                        "/.ai.code.files/")
     (make-directory (file-name-directory (directory-file-name path)) t)
-    (unless (zerop (if (magit-branch-p branch)
-                       (magit-call-git "worktree" "add" path branch)
-                     (magit-call-git "worktree" "add" "-b" branch path start-point)))
+    (unless (zerop (cond (detach (magit-call-git "worktree" "add" "--detach"
+                                                 path start-point))
+                         ((magit-branch-p branch)
+                          (magit-call-git "worktree" "add" path branch))
+                         (t (magit-call-git "worktree" "add" "-b" branch
+                                            path start-point))))
       (user-error "git worktree add failed; see the *magit-process* buffer"))
     path))
 
@@ -188,7 +196,9 @@ The real file lives in ROOT/.ai.code.files/ so it outlives the worktree."
      :continue ("--continue")
      :resume ("--resume" "%s")
      :conversations my/agent--claude-conversations
-     :before-continue my/agent--claude-stop-background)
+     :before-continue my/agent--claude-stop-background
+     :permission-mode ("--permission-mode" "%s")
+     :idle-seconds my/agent--claude-idle-seconds)
     (pi
      :switches ai-code-pi-program-switches
      :continue ("--continue")))
@@ -202,7 +212,13 @@ Each entry is (BACKEND . PLIST):
   :conversations    function returning ((PID . ID) ...) for the running
                     agents; none: conversations aren't recorded.
   :before-continue  function called with the directory before continuing
-                    its newest conversation, or picking one.")
+                    its newest conversation, or picking one.
+  :permission-mode  switches setting the permission mode, %s being it;
+                    none: `my/agent-task-start' refuses one.
+  :idle-seconds     function returning how long the agent in a directory
+                    has waited for input, nil while it works; none: a
+                    dispatched task is finished only once its agent exits.
+A prompt is passed as the last argument.")
 
 (defun my/agent--backend (key)
   "Return KEY of the selected backend's entry in `my/agent-backend-specs'."
@@ -232,6 +248,22 @@ Claude Code takes about 1.6 to give up on --continue or a missing --resume.")
 ;; In Claude Code, left arrow on an empty prompt opens the agent view and
 ;; moves the conversation to a background session. That session outlives
 ;; the terminal, and --continue then exits at once.
+(defun my/agent--claude-idle-seconds (dir)
+  "Return the seconds since the idle Claude Code agent in DIR last wrote its
+conversation, or nil when it is busy or unknown."
+  (when-let* ((buf (car (my/agent--session-buffers dir)))
+              (pid (process-id (get-buffer-process buf)))
+              (session (seq-find (lambda (s) (equal (alist-get 'pid s) pid))
+                                 (my/agent--claude-sessions)))
+              ((equal (alist-get 'status session) "idle"))
+              (id (alist-get 'sessionId session))
+              (file (car (file-expand-wildcards
+                          (expand-file-name
+                           (format "projects/*/%s.jsonl" id)
+                           (or (getenv "CLAUDE_CONFIG_DIR") "~/.claude"))))))
+    (float-time (time-since (file-attribute-modification-time
+                             (file-attributes file))))))
+
 (defun my/agent--claude-stop-background (dir)
   "Stop Claude Code's background sessions in DIR; they block --continue.
 Their conversations are kept."
@@ -303,26 +335,36 @@ else t (the newest in DIR)."
              (cdr recorded))
         t)))
 
-(defun my/agent--launch (dir continue)
+(defun my/agent--workspace-switches (dir)
+  "Return the switches recorded on DIR's workspace (see `my/agent-task-start')."
+  (when-let* ((name (my/agent--workspace-for dir)))
+    (persp-parameter 'my/agent-switches (persp-get-by-name name))))
+
+(defun my/agent--launch (dir continue &optional extra)
   "Start an agent rooted at DIR, without checking that it stays up.
 CONTINUE t continues the newest conversation in DIR; a string resumes the
-conversation with that id. See `my/agent-backend-specs'."
+conversation with that id. See `my/agent-backend-specs'. The switches
+recorded on DIR's workspace, then EXTRA, are added to the CLI's switches."
   (with-current-buffer (dired-noselect dir)
-    (let ((var (my/agent--backend :switches))
-          (args (when continue
-                  (if-let* (((stringp continue))
-                            (resume (my/agent--backend :resume)))
-                      (mapcar (lambda (a) (format a continue)) resume)
-                    (my/agent--backend :continue)))))
+    (let* ((var (my/agent--backend :switches))
+           (resume (when continue
+                     (if-let* (((stringp continue))
+                               (spec (my/agent--backend :resume)))
+                         (mapcar (lambda (a) (format a continue)) spec)
+                       (my/agent--backend :continue))))
+           (added (append (my/agent--workspace-switches dir) extra))
+           (args (append resume added)))
       ;; A conversation resumed by id needs no preparation: in Claude Code,
       ;; background sessions are copies with their own ids, maybe busy.
       (when (eq continue t)
         (my/agent--before-continue dir))
-      (cond ((not continue) (ai-code-cli-start))
-            ((and args var (boundp var))
+      (cond ((not args) (if continue (ai-code-cli-resume) (ai-code-cli-start)))
+            ((and var (boundp var))
              (cl-progv (list var) (list (append (symbol-value var) args))
                (ai-code-cli-start)))
-            (t (ai-code-cli-resume))))))
+            ((and continue (not added)) (ai-code-cli-resume))
+            (t (error "Backend %s has no :switches in `my/agent-backend-specs'"
+                      ai-code-selected-backend))))))
 
 (defun my/agent--await (dirs)
   "Wait `my/agent-start-wait' seconds; return the DIRS left without an agent."
@@ -336,17 +378,23 @@ conversation with that id. See `my/agent-backend-specs'."
       (accept-process-output nil 0.1))
     failed))
 
+(defun my/agent--exit-reason (dir)
+  "Return the start of the exited agent's terminal in DIR, or nil."
+  (when-let* ((dead (car (my/agent--buffers dir nil)))
+              (text (with-current-buffer dead
+                      (string-trim (buffer-substring-no-properties
+                                    (point-min) (min (point-max) 200)))))
+              ((not (string-empty-p text))))
+    text))
+
 (defun my/agent--launch-fresh (dir)
   "Start a new conversation in DIR after continuing one there failed."
-  (let ((why (when-let* ((dead (car (my/agent--buffers dir nil))))
-               (with-current-buffer dead
-                 (string-trim (buffer-substring-no-properties
-                               (point-min) (min (point-max) 200)))))))
+  (let ((why (my/agent--exit-reason dir)))
     (my/agent--launch dir nil)
     (unless (my/agent--session-buffers dir)
       (user-error "The agent didn't start in %s" dir))
     (message "New conversation in %s: %s" dir
-             (if (or (null why) (string-empty-p why)) "continuing failed" why))))
+             (or why "continuing failed"))))
 
 (defun my/agent--start-in (dir &optional resume)
   "Start an agent rooted at DIR.
@@ -470,15 +518,22 @@ buffer."
         (magit-toplevel))
       (user-error "Can't tell which Git checkout this workspace is for")))
 
-(defun my/agent--fetch ()
-  "Fetch in `default-directory'; return non-nil on success.
+(defun my/agent--fetch (&rest args)
+  "Fetch in `default-directory', with ARGS; return non-nil on success.
 Fails at once rather than wait for a passphrase or a dead network."
   (let ((process-environment
          (append '("GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=5"
                    "GIT_TERMINAL_PROMPT=0")
                  process-environment)))
     (message "Fetching...")
-    (zerop (magit-call-git "fetch"))))
+    (zerop (apply #'magit-call-git "fetch" args))))
+
+(defun my/agent--make-workspace (name dir)
+  "Create workspace NAME for checkout DIR without switching to it.
+Return the workspace."
+  (let ((persp (+workspace-new name)))
+    (set-persp-parameter 'my/agent-dir (expand-file-name dir) persp)
+    persp))
 
 (defun my/agent--offer-pull (root)
   "Offer to pull the main checkout ROOT when its upstream has new commits.
@@ -538,8 +593,8 @@ ai-code task file; describe the task there. The agent opens on the right."
     (when (+workspace-exists-p workspace)
       (user-error "Workspace %s already exists; jump to it with SPC j j" workspace))
     (setq path (my/agent--create-worktree root branch start))
-    (+workspace-switch workspace t)
-    (my/agent--set-workspace-dir path)
+    (my/agent--make-workspace workspace path)
+    (+workspace-switch workspace)
     (delete-other-windows)
     (dired path)
     (my/agent--create-task-file root path branch)
@@ -552,6 +607,135 @@ ai-code task file; describe the task there. The agent opens on the right."
       (dired path))
     (my/agent--start-in path)
     (my/agent--ensure-layout)))
+
+;;;; Dispatched tasks
+
+(defvar my/agent-dispatch-prefix "dispatch-"
+  "Prefix of the worktree folders `my/agent-task-start' creates.")
+
+(defvar my/agent-dispatch-idle-hours 3
+  "Hours an idle dispatched agent must be untouched to count as finished.
+More than the 2 h after which an idle `watch-pr' ends by itself.")
+
+(defun my/agent--dispatch-name (prompt)
+  "Return a worktree folder name for PROMPT, e.g. dispatch-watch-pr-12-1213-0905."
+  (let* ((text (replace-regexp-in-string
+                "\\`/\\([^: ]+:\\)?\\|[^ ]*/\\|\\.md\\_>" "" prompt))
+         (slug (replace-regexp-in-string "[^a-z0-9]+" "-" (downcase text))))
+    (format "%s%s-%s" my/agent-dispatch-prefix
+            (string-trim (truncate-string-to-width slug 30) "-+" "-+")
+            (format-time-string "%m%d-%H%M%S"))))
+
+(defun my/agent--discard (path workspace)
+  "Undo a failed `my/agent-task-start': its agent, WORKSPACE and worktree PATH."
+  (let ((kill-buffer-query-functions nil))
+    (mapc #'kill-buffer (append (my/agent--buffers path t)
+                                (my/agent--buffers path nil))))
+  (when (+workspace-exists-p workspace)
+    (+workspace-kill workspace))
+  (magit-call-git "worktree" "remove" "--force" path))
+
+(defun my/agent-task-start (repo prompt &optional permission-mode)
+  "Start an agent on PROMPT in a new worktree of REPO, without asking.
+The worktree, REPO/.worktrees/dispatch-..., is detached at a fresh
+origin/main; its workspace is created without switching to it. With
+PERMISSION-MODE, the agent runs in that mode, also when resumed. Signal an
+error, after removing what was made, when the agent doesn't start. Return
+the workspace name. agentfiles dispatch calls it through emacsclient,
+passing REPO and PROMPT in `server-eval-args-left' (see README.md)."
+  (require 'magit)
+  (require 'ai-code)
+  (let* ((default-directory (file-name-as-directory (expand-file-name repo)))
+         (root (my/agent--repo-root))
+         (default-directory root)
+         (name (my/agent--dispatch-name prompt))
+         (workspace (format "%s:%s" (my/agent--repo-name root) name))
+         (switches
+          (when permission-mode
+            (if-let* ((spec (my/agent--backend :permission-mode)))
+                (mapcar (lambda (a) (format a permission-mode)) spec)
+              (error "Backend %s has no permission mode" ai-code-selected-backend))))
+         path)
+    (with-demoted-errors "Dispatch cleanup: %S"
+      (my/agent-dispatch-cleanup root))
+    (unless (my/agent--fetch "origin")
+      (error "Couldn't fetch origin in %s" root))
+    (setq path (my/agent--create-worktree root name "origin/main" t))
+    (condition-case err
+        (let ((persp (my/agent--make-workspace workspace path)))
+          (set-persp-parameter 'my/agent-switches switches persp)
+          ;; ai-code shows a new agent in the selected frame: the one in use.
+          (cl-letf (((symbol-function
+                      'ai-code-backends-infra--display-buffer-in-side-window)
+                     #'ignore))
+            (my/agent--launch path nil (list prompt)))
+          (when (my/agent--await (list path))
+            (error "The agent didn't start in %s: %s" path
+                   (or (my/agent--exit-reason path) "no reason shown")))
+          (dolist (buf (cons (dired-noselect path)
+                             (my/agent--session-buffers path)))
+            (persp-add-buffer buf persp nil nil))
+          (message "Dispatched %s in workspace %s" prompt workspace)
+          workspace)
+      (error (my/agent--discard path workspace)
+             (signal (car err) (cdr err))))))
+
+(defun my/agent--shown-workspaces ()
+  "Return the names of the workspaces shown in a frame."
+  (mapcar (lambda (frame) (safe-persp-name (get-frame-persp frame)))
+          (frame-list)))
+
+(defun my/agent--pushed-p (dir)
+  "Non-nil if DIR has no changes and no commit missing from every remote."
+  (let ((default-directory dir))
+    (and (null (magit-git-lines "status" "--porcelain"))
+         (null (magit-git-lines "rev-list" "HEAD" "--not" "--remotes")))))
+
+(defun my/agent-dispatch-cleanup (&optional root)
+  "Remove the dispatched tasks of ROOT (default: this repo) that finished.
+Finished: its agent exited, or has been idle `my/agent-dispatch-idle-hours'.
+Removed: its agent, workspace, worktree and the local branch checked out
+there, when nothing in it is uncommitted or unpushed and no frame shows the
+workspace. Return the removed worktrees."
+  (interactive)
+  (require 'magit)
+  (let* ((root (or root (my/agent--repo-root)))
+         (default-directory root)
+         (prefix (concat "worktree "
+                         (file-name-as-directory
+                          (expand-file-name my/agent-worktrees-dir root))
+                         my/agent-dispatch-prefix))
+         (idle-fn (my/agent--backend :idle-seconds))
+         (shown (my/agent--shown-workspaces))
+         removed kept)
+    (dolist (line (magit-git-lines "worktree" "list" "--porcelain"))
+      (when (string-prefix-p prefix line)
+        (let* ((dir (file-name-as-directory (substring line 9)))
+               (running (my/agent--session-buffers dir))
+               (idle (and running idle-fn (funcall idle-fn dir)))
+               (workspace (my/agent--workspace-for dir)))
+          (when (or (not running)
+                    (and idle (> idle (* 3600 my/agent-dispatch-idle-hours))))
+            (if (or (member workspace shown) (not (my/agent--pushed-p dir)))
+                (push dir kept)
+              (let ((branch (let ((default-directory dir))
+                              (magit-get-current-branch)))
+                    (kill-buffer-query-functions nil))
+                (my/agent--stop running)
+                (mapc #'kill-buffer (my/agent--buffers dir nil))
+                (when workspace (+workspace-kill workspace))
+                (if (not (zerop (magit-call-git "worktree" "remove" dir)))
+                    (push dir kept)
+                  ;; Every commit of it is on a remote (`my/agent--pushed-p').
+                  (when branch (magit-call-git "branch" "-D" branch))
+                  (push dir removed))))))))
+    (when (or removed kept (called-interactively-p 'any))
+      (message "Dispatched tasks: %d removed%s" (length removed)
+               (if kept
+                   (format "; kept (shown, unpushed or locked): %s"
+                           (mapconcat #'abbreviate-file-name kept ", "))
+                 "")))
+    removed))
 
 ;; A lost session file (e.g. after a Doom upgrade rebuilt .local) leaves task
 ;; worktrees on disk with no workspace. This brings one back.
@@ -980,6 +1164,7 @@ Runs in the current project, so the agent can read its files."
        :desc "Resume all agents"         "R" #'my/agent-resume-all
        :desc "Pick a past conversation"  "p" #'my/agent-pick
        :desc "Repo home (questions)"     "h" #'my/agent-home
+       :desc "Clean up dispatched tasks" "c" #'my/agent-dispatch-cleanup
        :desc "Scratch agent"             "s" #'my/agent-scratch
        :desc "Ask once"                  "a" #'my/ask
        :desc "Sessions dashboard"        "d" #'ai-code-session-dashboard
