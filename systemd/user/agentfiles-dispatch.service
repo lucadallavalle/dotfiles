@@ -3,4 +3,6 @@ Description=agentfiles dispatch pass
 
 [Service]
 Type=oneshot
+# A hung launch would otherwise block every later pass.
+TimeoutStartSec=10min
 ExecStart=%h/.local/bin/agentfiles dispatch

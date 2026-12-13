@@ -189,8 +189,9 @@ The real file lives in ROOT/.ai.code.files/ so it outlives the worktree."
 
 ;; Everything that depends on the backend is in this table, so moving to
 ;; another one means adding an entry. Without an entry, or without a key,
-;; the generic behaviour applies (noted per key).
-(defvar my/agent-backend-specs
+;; the generic behaviour applies (noted per key). A constant, so that loading
+;; this file again applies an edit to it.
+(defconst my/agent-backend-specs
   '((claude-code
      :switches ai-code-claude-code-program-switches
      :continue ("--continue")

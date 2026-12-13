@@ -16,7 +16,7 @@
     # Apps
     ~/.ssh-agent: ssh-agent
     ~/.config/environment.d/ssh-agent.conf: environment.d/ssh-agent.conf
-    ~/.config/systemd/user/ssh-agent.service.d/lifetime.conf: systemd/user/ssh-agent.service.d/lifetime.conf
+    ~/.config/systemd/user/ssh-add-keys.service: systemd/user/ssh-add-keys.service
     ~/.config/systemd/user/agentfiles-dispatch.service: systemd/user/agentfiles-dispatch.service
     ~/.config/systemd/user/agentfiles-dispatch.timer: systemd/user/agentfiles-dispatch.timer
     ~/.thefuck: thefuck
@@ -40,3 +40,4 @@
 - shell:
     - [git submodule update --init --recursive, Installing submodules]
     - ["! command -v systemctl >/dev/null || systemctl --user enable --now ssh-agent.socket", Enabling ssh-agent]
+    - ["! command -v ksshaskpass >/dev/null || systemctl --user enable ssh-add-keys.service", Loading SSH keys at login]
