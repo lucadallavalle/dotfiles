@@ -54,4 +54,9 @@
            :files ("*.el" "filters" "preprocessors")))
 
 (package! catppuccin-theme)
-(package! ai-code)
+
+;; Agents over ACP. Pinned to the commits tested together; bump all three
+;; at once and rerun tests/agents-live.el.
+(package! agent-shell :pin "220d618d05ef123502224b6ead87f08afe2fbd2d")
+(package! acp :pin "d88257acea098a4777366a42c177a27f0b2ca103")
+(package! shell-maker :pin "6745635b4f5e62c3fe07a0f09b8dd4d92b79839d")
