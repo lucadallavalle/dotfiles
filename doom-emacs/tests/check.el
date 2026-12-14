@@ -89,16 +89,20 @@
 
 (defun check-compile (files)
   "Fail on any byte-compiler warning or error in FILES."
-  (let ((byte-compile-dest-file-function
-         (lambda (_) (make-temp-file "check" nil ".elc")))
-        (warnings 0))
+  (let* ((temps nil)
+         (byte-compile-dest-file-function
+          (lambda (_) (car (push (make-temp-file "check" nil ".elc") temps))))
+         (warnings 0))
     (add-function :before byte-compile-log-warning-function
                   (lambda (&rest _) (cl-incf warnings)))
-    (dolist (file files)
-      (if (byte-compile-file file)
-          ;; Later files call functions defined in earlier ones.
-          (load file nil t)
-        (check-fail "%s: does not compile" file)))
+    (unwind-protect
+        (dolist (file files)
+          (if (byte-compile-file file)
+              ;; Later files call functions defined in earlier ones.
+              (load file nil t)
+            (check-fail "%s: does not compile" file)))
+      (dolist (temp temps)
+        (when (file-exists-p temp) (delete-file temp))))
     (unless (zerop warnings)
       (check-fail "%d byte-compiler warning(s), listed above" warnings))))
 
