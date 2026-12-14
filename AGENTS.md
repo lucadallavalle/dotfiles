@@ -24,7 +24,7 @@ Personal dotfiles, symlinked into `$HOME` via [dotbot](https://github.com/anisha
 - In a task worktree (`.worktrees/<branch>`), `~/.config/doom` is still the main checkout: to try an edit live, load the file by its worktree path. The main checkout's version comes back at the next restart until the branch is merged.
 - `init.el`, `packages.el`: need `doom sync` and a daemon restart.
 - Ask before `doom sync`, `doom upgrade`, restarting or killing the daemon, and any `emacsclient -e` that changes windows or workspaces. Reading state is fine.
-- `functions/agents.el` uses internal ai-code functions (unpinned): check the installed source in `~/.config/emacs/.local/straight/repos/ai-code-interface.el/` before relying on one.
+- `functions/agents.el` drives agents through agent-shell (ACP), pinned with acp and shell-maker in `packages.el`: check the installed source in `~/.config/emacs/.local/straight/repos/agent-shell/` before relying on a function. Bump the pins together, then run `doom-emacs/tests/agents-live.el`.
 - After each change, say whether it needs a load, `doom sync` or a restart.
 - Gate: `pre-commit run doom-elisp --all-files` passes before any elisp change is committed or loaded into the running Emacs.
 

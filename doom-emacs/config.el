@@ -114,24 +114,33 @@
 ;; Import other document formats into Org through pandoc
 (use-package! org-pandoc-import :after org)
 
-;; Coding agents (see README.md and functions/agents.el)
-(use-package! ai-code
-  :demand t
+;; Coding agents over ACP (see README.md and functions/agents.el)
+(use-package! agent-shell
+  :defer t
   :config
-  (ai-code-set-backend 'claude-code)      ; later: 'pi
-  ;; Task worktrees go in each repo's .worktrees/ folder (see functions/agents.el).
-  ;; This only affects ai-code's own worktree command, if you use it directly.
-  (setq ai-code-git-worktree-root (expand-file-name "~/worktrees"))
-  ;; Agent window on the right, as in the layout
-  (setq ai-code-backends-infra-window-side 'right
-        ai-code-backends-infra-window-width 90)
-  ;; Upstream default became ghostel (not installed); Doom's vterm module provides vterm
-  (setq ai-code-backends-infra-terminal-backend 'vterm)
-  (map! :leader :desc "AI code" "o c" #'ai-code-menu)
-  (global-auto-revert-mode 1)
-  (setq auto-revert-interval 1)
-  (after! magit
-    (ai-code-magit-setup-transients)))
+  ;; functions/agents.el picks the conversation; never ask.
+  (setq agent-shell-session-strategy 'new
+        agent-shell-preferred-agent-config 'opencode
+        ;; On resume, show the last exchange, not the whole conversation.
+        agent-shell-session-restore-verbosity 'last
+        agent-shell-permission-responder-function #'my/agent-permission-responder
+        ;; Agent window on the right, as in the layout
+        agent-shell-display-action
+        '((display-buffer-reuse-window display-buffer-in-side-window)
+          (side . right)
+          (slot . 0)
+          (window-width . 90)
+          (preserve-size . (t . nil))
+          (dedicated . t))
+        ;; Files the agent links to open in the file window, not its panel.
+        agent-shell-file-display-action
+        '((display-buffer-reuse-window display-buffer-use-some-window)
+          (inhibit-same-window . t)))
+  (set-evil-initial-state! 'agent-shell-mode 'insert))
+
+;; Agents edit files on disk: show their changes at once.
+(global-auto-revert-mode 1)
+(setq auto-revert-interval 1)
 
 ;; List the repo's worktrees in every Magit status buffer
 (after! magit

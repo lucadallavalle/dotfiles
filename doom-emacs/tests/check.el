@@ -7,7 +7,7 @@
 ;; 1. Every .el file reads cleanly (balanced parentheses, valid syntax).
 ;; 2. functions/*.el byte-compile without a single warning, against the
 ;;    installed Doom and packages. A call to a function that no longer exists
-;;    (a typo, or an ai-code internal removed by an upgrade) is such a warning.
+;;    (a typo, or an agent-shell function removed by an upgrade) is such a warning.
 ;;
 ;; 3. functions/*.el, tests/*.el and config.el are indented the way Emacs
 ;;    indents them; a file that isn't is re-indented in place and the check
@@ -27,6 +27,12 @@
    (let ((dir (getenv "EMACSDIR")))
      (if (member dir '(nil "")) (expand-file-name "~/.config/emacs") dir)))
   "Where Doom is installed.")
+
+(defvar check-local-dir
+  (let ((dir (getenv "DOOMLOCALDIR")))
+    (file-name-as-directory
+     (if (member dir '(nil "")) (expand-file-name ".local" check-emacs-dir) dir)))
+  "Doom's packages and state, as Doom finds them.")
 
 (defvar check-failures 0)
 
@@ -56,8 +62,8 @@
   "Load Doom's macros and the packages the config calls; nil without Doom."
   (let ((build (seq-find #'file-directory-p
                          (file-expand-wildcards
-                          (expand-file-name ".local/straight/build-*"
-                                            check-emacs-dir)))))
+                          (expand-file-name "straight/build-*"
+                                            check-local-dir)))))
     (when build
       (setq user-emacs-directory check-emacs-dir)
       (add-to-list 'load-path (expand-file-name "lisp" check-emacs-dir))
@@ -77,23 +83,26 @@
       (advice-add #'calculate-lisp-indent :override
                   #'+emacs-lisp--calculate-lisp-indent-a)
       (dolist (feature '(magit treemacs persp-mode org org-element org-id evil
-                         ai-code ai-code-git ai-code-session
-                         ai-code-backends-infra))
+                         ansi-color agent-shell))
         (require feature))
       t)))
 
 (defun check-compile (files)
   "Fail on any byte-compiler warning or error in FILES."
-  (let ((byte-compile-dest-file-function
-         (lambda (_) (make-temp-file "check" nil ".elc")))
-        (warnings 0))
+  (let* ((temps nil)
+         (byte-compile-dest-file-function
+          (lambda (_) (car (push (make-temp-file "check" nil ".elc") temps))))
+         (warnings 0))
     (add-function :before byte-compile-log-warning-function
                   (lambda (&rest _) (cl-incf warnings)))
-    (dolist (file files)
-      (if (byte-compile-file file)
-          ;; Later files call functions defined in earlier ones.
-          (load file nil t)
-        (check-fail "%s: does not compile" file)))
+    (unwind-protect
+        (dolist (file files)
+          (if (byte-compile-file file)
+              ;; Later files call functions defined in earlier ones.
+              (load file nil t)
+            (check-fail "%s: does not compile" file)))
+      (dolist (temp temps)
+        (when (file-exists-p temp) (delete-file temp))))
     (unless (zerop warnings)
       (check-fail "%d byte-compiler warning(s), listed above" warnings))))
 
