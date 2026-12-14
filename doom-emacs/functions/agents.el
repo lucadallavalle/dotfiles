@@ -199,6 +199,22 @@ Not once its shell failed (e.g. a resume was refused) or its process died."
                     'agent-shell-viewport-edit-mode 'treemacs-mode
                     'my/agent-dashboard-mode)))
 
+(defun my/agent--display-in-file-window (buffer alist)
+  "From a dedicated panel, display BUFFER in an existing editor window."
+  (when (and (window-parameter nil 'window-side)
+             (window-dedicated-p)
+             (my/agent--panel-buffer-p (window-buffer))
+             (with-current-buffer buffer
+               (or buffer-file-name (derived-mode-p 'dired-mode 'magit-status-mode))))
+    (or (display-buffer-reuse-window buffer alist)
+        (display-buffer-use-some-window buffer (cons '(some-window . mru) alist)))))
+
+;; Try this after command-specific actions, before Emacs falls back to splitting.
+(setf (car display-buffer-base-action)
+      (cons #'my/agent--display-in-file-window
+            (remq #'my/agent--display-in-file-window
+                  (ensure-list (car display-buffer-base-action)))))
+
 (defun my/agent--show-agent (buffer)
   "Show agent BUFFER in its panel, without selecting it; return the window."
   (save-selected-window
@@ -466,28 +482,43 @@ worktree."
 
 (defun my/agent--dashboard-row (workspace dir buf)
   "Return the dashboard row for WORKSPACE, its checkout DIR and agent BUF."
-  (let* ((status (cond ((null buf) "none")
-                       ((not (my/agent--live-p buf)) "exited")
-                       (t (symbol-name (agent-shell-status :shell-buffer buf)))))
-         (idle (and buf (my/agent--live-p buf)
-                    (my/agent--idle-seconds dir))))
+  (let* ((live (and buf (my/agent--live-p buf)))
+         (status (cond ((null buf) 'none)
+                       (live (agent-shell-status :shell-buffer buf))
+                       (t 'exited)))
+         (activity (and live (agent-shell-last-activity-time :shell-buffer buf)))
+         (idle (when (eq status 'ready)
+                 (let ((since (buffer-local-value 'my/agent--status-since buf)))
+                   (when (or since activity)
+                     (- (float-time) (max (or since 0) (float-time (or activity 0))))))))
+         ;; Active agents lead; sessions without an idle time follow idle agents.
+         (sort-key (cond ((memq status '(busy blocked)) (- (float-time (or activity 1))))
+                         (idle idle)
+                         (t 1.0e+INF))))
     (list (cons dir buf)
           (vector workspace
-                  (propertize status 'face
+                  (propertize (symbol-name status) 'face
                               (pcase status
-                                ("blocked" 'warning)
-                                ((or "exited" "failed") 'error)
-                                ("busy" 'success)
+                                ('blocked 'warning)
+                                ((or 'exited 'failed) 'error)
+                                ('busy 'success)
                                 (_ 'shadow)))
-                  (cond ((null idle) "")
-                        ((< idle 3600) (format "%dm" (/ idle 60)))
-                        (t (format "%dh" (/ idle 3600))))
+                  (propertize (cond ((null idle) " ")
+                                    ((< idle 3600) (format "%dm" (/ idle 60)))
+                                    (t (format "%dh" (/ idle 3600))))
+                              'my/agent-idle-order sort-key)
                   (if buf (buffer-name buf) (abbreviate-file-name dir))))))
+
+(defun my/agent--dashboard-idle-less-p (a b)
+  "Compare dashboard rows A and B by unrounded idle time."
+  (< (get-text-property 0 'my/agent-idle-order (aref (cadr a) 2))
+     (get-text-property 0 'my/agent-idle-order (aref (cadr b) 2))))
 
 (define-derived-mode my/agent-dashboard-mode tabulated-list-mode "Agents"
   "Agents of all workspaces. RET jumps to one, x stops it, D opens Magit."
   (setq tabulated-list-format [("Workspace" 34 t) ("Status" 8 t)
-                               ("Idle" 5 nil) ("Agent" 0 nil)]
+                               ("Idle" 5 my/agent--dashboard-idle-less-p) ("Agent" 0 nil)]
+        tabulated-list-sort-key '("Idle" . nil)
         tabulated-list-entries #'my/agent--dashboard-entries
         tabulated-list-padding 1)
   (tabulated-list-init-header))
