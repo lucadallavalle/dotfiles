@@ -50,7 +50,7 @@ The layout check runs on `SPC j l`, on each switch to such a workspace, and at t
 | It finds                                         | It does                                                              |
 |--------------------------------------------------|----------------------------------------------------------------------|
 | The frame zoomed (`SPC j z`)                     | Leaves zoom                                                          |
-| A panel (agent, tree, dashboard) in a file window | Unlocks the window and shows its last file, else the checkout folder; logs `Layout repaired: …` in `*Messages*` |
+| A panel (agent, tree, dashboard) in a file window | Unlocks the window and shows its last file, else the checkout folder (a dashboard's window is closed instead); logs `Layout repaired: …` in `*Messages*` |
 | Nothing but panels                               | Turns the selected one into the file window, then as above           |
 | A running agent, the tree or the dashboard not shown | Shows it in its panel                                            |
 

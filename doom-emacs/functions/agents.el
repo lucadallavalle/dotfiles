@@ -427,6 +427,20 @@ new one when that fails."
 
 (advice-add 'ai-code-session-dashboard :after #'my/agent-dashboard-dedicate-a)
 
+;; ai-code (since #618) shows the dashboard in a plain bottom split. The
+;; layout check and saved layouts expect a side window: put it back in one.
+(defvar ai-code-session-dashboard--display-action)
+(with-eval-after-load 'ai-code-session
+  (if (not (boundp 'ai-code-session-dashboard--display-action))
+      (display-warning 'my/agent "ai-code no longer defines \
+ai-code-session-dashboard--display-action: the dashboard may break the layout")
+    (setq ai-code-session-dashboard--display-action
+          '((display-buffer-reuse-window display-buffer-in-side-window)
+            (side . bottom)
+            (slot . 0)
+            (window-height . fit-window-to-buffer)
+            (preserve-size . (nil . t))))))
+
 (defun my/agent--task-file (dir)
   "Return the task file linked into worktree DIR, or nil."
   (seq-find #'file-symlink-p (directory-files dir t "\\.org\\'")))
@@ -851,15 +865,20 @@ Each window shows the last file it showed instead, else the checkout."
       (let ((panel (window-buffer win)))
         (when (and (not (window-parameter win 'window-side))
                    (my/agent--panel-buffer-p panel))
-          (set-window-dedicated-p win nil)
-          (set-window-buffer
-           win
-           (or (seq-find (lambda (buf)
-                           (and (buffer-live-p buf)
-                                (not (my/agent--panel-buffer-p buf))))
-                         (mapcar #'car (window-prev-buffers win)))
-               (dired-noselect (or (my/agent--workspace-dir)
-                                   default-directory))))
+          ;; A split ai-code made for the dashboard, maybe in a saved layout:
+          ;; close it rather than leave an extra file window.
+          (if (and (equal (buffer-name panel) ai-code-session-dashboard-buffer-name)
+                   (window-deletable-p win))
+              (delete-window win)
+            (set-window-dedicated-p win nil)
+            (set-window-buffer
+             win
+             (or (seq-find (lambda (buf)
+                             (and (buffer-live-p buf)
+                                  (not (my/agent--panel-buffer-p buf))))
+                           (mapcar #'car (window-prev-buffers win)))
+                 (dired-noselect (or (my/agent--workspace-dir)
+                                     default-directory)))))
           (push (buffer-name panel) freed))))
     freed))
 
@@ -964,10 +983,12 @@ Call FN with ARGS when the session has no workspace."
 
 (advice-add 'ai-code-session-dashboard-visit :around #'my/agent-dashboard-visit-a)
 
-;; Evil's normal state hides the dashboard's own keys (RET, r, g, k, D), so
-;; bind evil-friendly ones. j/k keep moving the cursor.
+;; Evil-friendly dashboard keys. ai-code binds its own k (kill) and g (refresh)
+;; in normal state: unbind them so k moves the cursor and g stays a prefix.
 (map! :after ai-code-session
       :map ai-code-session-dashboard-mode-map
+      :n "k"   nil
+      :n "g"   nil
       :n "RET" #'ai-code-session-dashboard-visit
       :n "gr"  #'ai-code-session-dashboard-refresh
       :n "x"   #'ai-code-session-dashboard-kill-session
