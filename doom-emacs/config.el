@@ -125,7 +125,8 @@
   ;; Agent window on the right, as in the layout
   (setq ai-code-backends-infra-window-side 'right
         ai-code-backends-infra-window-width 90)
-  ;; (setq ai-code-backends-infra-terminal-backend 'eat)
+  ;; Upstream default became ghostel (not installed); Doom's vterm module provides vterm
+  (setq ai-code-backends-infra-terminal-backend 'vterm)
   (map! :leader :desc "AI code" "o c" #'ai-code-menu)
   (global-auto-revert-mode 1)
   (setq auto-revert-interval 1)
