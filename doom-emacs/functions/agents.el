@@ -464,6 +464,9 @@ worktree."
 
 (defvar my/agent-dashboard-buffer-name "*Agents*")
 
+(defvar-local my/agent-dashboard-pinned nil
+  "Non-nil if this agent without a workspace is pinned in the dashboard.")
+
 (defun my/agent--dashboard-entries ()
   "Return the dashboard's rows: ((DIR . BUFFER) [COLUMNS]) for each agent."
   (let ((rows nil)
@@ -476,13 +479,16 @@ worktree."
     (dolist (buf (and (featurep 'agent-shell) (agent-shell-buffers)))
       (unless (memq buf seen)
         (push (my/agent--dashboard-row
-               "-" (buffer-local-value 'default-directory buf) buf)
+               nil (buffer-local-value 'default-directory buf) buf)
               rows)))
     (nreverse rows)))
 
 (defun my/agent--dashboard-row (workspace dir buf)
   "Return the dashboard row for WORKSPACE, its checkout DIR and agent BUF."
-  (let* ((live (and buf (my/agent--live-p buf)))
+  (let* ((pinned (if workspace
+                     (persp-parameter 'my/agent-dashboard-pinned (persp-get-by-name workspace))
+                   (and buf (buffer-local-value 'my/agent-dashboard-pinned buf))))
+         (live (and buf (my/agent--live-p buf)))
          (status (cond ((null buf) 'none)
                        (live (agent-shell-status :shell-buffer buf))
                        (t 'exited)))
@@ -496,7 +502,8 @@ worktree."
                          (idle idle)
                          (t 1.0e+INF))))
     (list (cons dir buf)
-          (vector workspace
+          (vector (propertize (if pinned "*" " ") 'my/agent-workspace workspace)
+                  (or workspace "-")
                   (propertize (symbol-name status) 'face
                               (pcase status
                                 ('blocked 'warning)
@@ -509,17 +516,42 @@ worktree."
                               'my/agent-idle-order sort-key)
                   (if buf (buffer-name buf) (abbreviate-file-name dir))))))
 
-(defun my/agent--dashboard-idle-less-p (a b)
-  "Compare dashboard rows A and B by unrounded idle time."
-  (< (get-text-property 0 'my/agent-idle-order (aref (cadr a) 2))
-     (get-text-property 0 'my/agent-idle-order (aref (cadr b) 2))))
+(defun my/agent--dashboard-less-p (column a b)
+  "Compare dashboard rows A and B by COLUMN, keeping pinned rows first."
+  (let* ((cols-a (cadr a))
+         (cols-b (cadr b))
+         (pinned-a (equal (aref cols-a 0) "*"))
+         (pinned-b (equal (aref cols-b 0) "*"))
+         (value-a (aref cols-a column))
+         (value-b (aref cols-b column)))
+    (cond
+     ((not (eq pinned-a pinned-b))
+      ;; Tabulated List swaps the arguments when reversing a column's sort.
+      (if (cdr tabulated-list-sort-key) pinned-b pinned-a))
+     ((= column 3)
+      (< (get-text-property 0 'my/agent-idle-order value-a)
+         (get-text-property 0 'my/agent-idle-order value-b)))
+     (t (string< value-a value-b)))))
+
+(defun my/agent--dashboard-print-row (id columns)
+  "Print a row, adding a small gap at the end of the pinned group."
+  (when-let* (((and (not (bobp)) (not (equal (aref columns 0) "*"))))
+              (previous (tabulated-list-get-entry (1- (point))))
+              ((equal (aref previous 0) "*")))
+    (put-text-property (1- (point)) (point) 'line-spacing 0.4))
+  (tabulated-list-print-entry id columns))
 
 (define-derived-mode my/agent-dashboard-mode tabulated-list-mode "Agents"
-  "Agents of all workspaces. RET jumps to one, x stops it, D opens Magit."
-  (setq tabulated-list-format [("Workspace" 34 t) ("Status" 8 t)
-                               ("Idle" 5 my/agent--dashboard-idle-less-p) ("Agent" 0 nil)]
+  "Agents of all workspaces. RET visits, p pins, x stops, D opens Magit."
+  (setq tabulated-list-format
+        `[(" " 1 nil)
+          ("Workspace" 34 ,(apply-partially #'my/agent--dashboard-less-p 1))
+          ("Status" 8 ,(apply-partially #'my/agent--dashboard-less-p 2))
+          ("Idle" 5 ,(apply-partially #'my/agent--dashboard-less-p 3))
+          ("Agent" 0 nil)]
         tabulated-list-sort-key '("Idle" . nil)
         tabulated-list-entries #'my/agent--dashboard-entries
+        tabulated-list-printer #'my/agent--dashboard-print-row
         tabulated-list-padding 1)
   (tabulated-list-init-header))
 
@@ -567,6 +599,25 @@ worktree."
       (when buf
         (select-window (my/agent--show-agent buf))))))
 
+(defun my/agent-dashboard-toggle-pin ()
+  "Pin or unpin the dashboard row at point."
+  (interactive)
+  (let* ((entry (or (tabulated-list-get-entry) (user-error "No agent here")))
+         (marker (aref entry 0))
+         (workspace (get-text-property 0 'my/agent-workspace marker))
+         (pinned (not (equal marker "*"))))
+    (if workspace
+        (let ((persp (persp-get-by-name workspace)))
+          (unless (perspective-p persp)
+            (user-error "Workspace no longer exists"))
+          (set-persp-parameter 'my/agent-dashboard-pinned pinned persp))
+      (let ((buf (cdr (tabulated-list-get-id))))
+        (unless (buffer-live-p buf)
+          (user-error "Agent buffer no longer exists"))
+        (with-current-buffer buf
+          (setq my/agent-dashboard-pinned pinned))))
+    (my/agent-dashboard-refresh)))
+
 (defun my/agent-dashboard-stop ()
   "Stop the agent of the row at point; its conversation is kept."
   (interactive)
@@ -586,6 +637,7 @@ worktree."
 (map! :map my/agent-dashboard-mode-map
       :n "RET" #'my/agent-dashboard-visit
       :n "gr"  #'my/agent-dashboard-refresh
+      :n "p"   #'my/agent-dashboard-toggle-pin
       :n "x"   #'my/agent-dashboard-stop
       :n "D"   #'my/agent-dashboard-magit
       :n "q"   #'quit-window)
