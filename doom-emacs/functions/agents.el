@@ -146,23 +146,22 @@ folder: its HEAD is detached at START-POINT. Return the worktree path."
     (make-directory (file-name-directory (directory-file-name path)) t)
     (unless (zerop (cond (detach (magit-call-git "worktree" "add" "--detach"
                                                  path start-point))
-                         ((magit-branch-p branch)
+                         ((magit-ref-exists-p (concat "refs/heads/" branch))
                           (magit-call-git "worktree" "add" path branch))
                          (t (magit-call-git "worktree" "add" "-b" branch
                                             path start-point))))
       (user-error "git worktree add failed; see the *magit-process* buffer"))
     path))
 
-(defun my/agent--read-branch (start-point)
-  "Read a valid new branch name, starting at START-POINT."
-  (let (name)
-    (while (not name)
-      (let ((input (read-string (format "Task branch (from %s): " start-point))))
-        (if (magit-git-success "check-ref-format" "--branch" input)
-            (setq name input)
-          (message "Invalid branch name: %s" input)
-          (sit-for 1))))
-    name))
+(defun my/agent--read-task-name ()
+  "Read a task name and turn it into a branch and worktree name."
+  (let* ((name (read-string "Task name: "))
+         (branch (string-trim
+                  (replace-regexp-in-string "[^a-z0-9]+" "-" (downcase name))
+                  "-" "-")))
+    (when (string-empty-p branch)
+      (user-error "Task name needs at least one letter or digit"))
+    branch))
 
 ;;; Agent buffers
 
@@ -409,21 +408,21 @@ new one when that fails."
   (seq-find #'file-symlink-p (directory-files dir t "\\.org\\'")))
 
 (defun my/agent--create-task-file (root path branch)
-  "Offer to create a task file for BRANCH, linked into PATH; return the link.
+  "Create a task file for BRANCH, linked into PATH; return the link.
 The real file lives in ROOT's `my/agent-task-dir', so it outlives the
 worktree."
-  (when (y-or-n-p "Create a task file for this task? ")
-    (let* ((name (format "task_%s_%s.org" (format-time-string "%Y%m%d")
-                         (replace-regexp-in-string "[^[:alnum:]]+" "_" branch)))
-           (file (expand-file-name name (expand-file-name my/agent-task-dir root)))
-           (link (expand-file-name name path)))
-      (make-directory (file-name-directory file) t)
-      (unless (file-exists-p file)
-        (with-temp-file file
-          (insert "#+TITLE: " branch "\n\n* ")))
-      (unless (file-exists-p link)
-        (make-symbolic-link file link))
-      link)))
+  (let* ((name (format "task_%s_%s.org" (format-time-string "%Y%m%d")
+                       (replace-regexp-in-string "[^[:alnum:]]+" "_" branch)))
+         (file (expand-file-name name (expand-file-name my/agent-task-dir root)))
+         (link (expand-file-name name path)))
+    (make-directory (file-name-directory file) t)
+    (unless (file-exists-p file)
+      (with-temp-file file
+        (insert "#+TITLE: " branch "\n\n* ")))
+    (my/agent--exclude root (concat "/" name))
+    (unless (file-exists-p link)
+      (make-symbolic-link file link))
+    link))
 
 (defun my/agent--task-file-p ()
   "Non-nil if the current buffer visits a task file."
@@ -483,6 +482,22 @@ worktree."
               rows)))
     (nreverse rows)))
 
+(defun my/agent--dashboard-workspace-label (workspace dir)
+  "Show the current branch for home checkout DIR, or use WORKSPACE."
+  (or (when (and workspace (file-directory-p dir))
+        (require 'magit)
+        (let ((default-directory dir))
+          (pcase (magit-git-lines "rev-parse" "--path-format=absolute"
+                                  "--git-dir" "--git-common-dir"
+                                  "--symbolic-full-name" "HEAD")
+            (`(,git-dir ,common-dir ,head)
+             ;; Linked worktrees keep their task names, including detached ones.
+             (when (equal git-dir common-dir)
+               (format "%s:%s" (my/agent--repo-name dir)
+                       (string-remove-prefix "refs/heads/" head)))))))
+      workspace
+      "-"))
+
 (defun my/agent--dashboard-row (workspace dir buf)
   "Return the dashboard row for WORKSPACE, its checkout DIR and agent BUF."
   (let* ((pinned (if workspace
@@ -503,7 +518,7 @@ worktree."
                          (t 1.0e+INF))))
     (list (cons dir buf)
           (vector (propertize (if pinned "*" " ") 'my/agent-workspace workspace)
-                  (or workspace "-")
+                  (my/agent--dashboard-workspace-label workspace dir)
                   (propertize (symbol-name status) 'face
                               (pcase status
                                 ('blocked 'warning)
@@ -713,27 +728,20 @@ Return the workspace."
     (set-persp-parameter 'my/agent-dir (expand-file-name dir) persp)
     persp))
 
-(defun my/agent--offer-pull (root)
-  "Offer to pull the main checkout ROOT when its upstream has new commits.
-Never blocks: a failed fetch or pull is reported and the task goes on."
-  (let ((default-directory root))
-    (when-let* ((upstream (magit-git-string "rev-parse" "--abbrev-ref"
-                                            "--symbolic-full-name" "@{upstream}")))
-      (if (not (my/agent--fetch))
-          (progn (message "Couldn't fetch %s; starting from what is here" upstream)
-                 (sit-for 1.5))
-        (let ((behind (string-to-number
-                       (or (magit-git-string "rev-list" "--count"
-                                             (concat "HEAD.." upstream))
-                           "0"))))
-          (when (and (> behind 0)
-                     (y-or-n-p (format "%s is %d commit(s) behind %s. Pull first? "
-                                       (or (magit-get-current-branch) "HEAD")
-                                       behind upstream)))
-            (unless (zerop (magit-call-git "merge" "--ff-only" upstream))
-              (message "Couldn't fast-forward (local changes or diverged); pick %s as the start point instead"
-                       upstream)
-              (sit-for 2))))))))
+(defun my/agent--task-start-point ()
+  "Return the task base commit from the main checkout.
+Use the fetched upstream if it can fast-forward HEAD; otherwise use HEAD."
+  (let ((head (or (magit-rev-parse "HEAD")
+                  (user-error "Make an initial commit before starting a task"))))
+    (or (when-let* ((branch (magit-get-current-branch))
+                    (remote (magit-get "branch" branch "remote")))
+          (if (not (my/agent--fetch remote))
+              (progn (message "Couldn't fetch %s; starting from local HEAD" remote)
+                     nil)
+            (when-let* ((upstream (magit-rev-parse "@{upstream}"))
+                        ((magit-git-success "merge-base" "--is-ancestor" head upstream)))
+              upstream)))
+        head)))
 
 ;; PRs here are squash-merged: the branch's own commits never reach main, so
 ;; an ancestry test alone calls every finished task unmerged. A squash is
@@ -754,30 +762,23 @@ Never blocks: a failed fetch or pull is reported and the task goes on."
 
 (defun my/agent-task ()
   "Start a new task: branch + worktree + workspace + agent.
-The worktree goes in the repo's .worktrees/ folder. You're offered a task
-file; describe the task there. The agent opens on the right."
+The worktree goes in the repo's .worktrees/ folder. Describe the task in
+the Org file that opens next to the agent."
   (interactive)
   (require 'magit)
   (let* ((root (my/agent--repo-root))
          (default-directory root)
          (repo (my/agent--repo-name root))
-         (_ (my/agent--offer-pull root))
-         (start (magit-read-starting-point "Start task from"))
-         (branch (my/agent--read-branch start))
+         (branch (my/agent--read-task-name))
          (workspace (format "%s:%s" repo branch))
          (path nil))
     (when (+workspace-exists-p workspace)
       (user-error "Workspace %s already exists; jump to it with SPC j j" workspace))
-    (setq path (my/agent--create-worktree root branch start))
+    (setq path (my/agent--create-worktree root branch (my/agent--task-start-point)))
     (my/agent--make-workspace workspace path)
     (+workspace-switch workspace)
     (delete-other-windows)
-    (if-let* ((task (my/agent--create-task-file root path branch)))
-        (progn
-          ;; The link into the worktree must not be committed either.
-          (my/agent--exclude root (concat "/" (file-name-nondirectory task)))
-          (find-file task))
-      (dired path))
+    (find-file (my/agent--create-task-file root path branch))
     (my/agent--start-in path)
     (my/agent--ensure-layout)))
 
@@ -1048,6 +1049,16 @@ agent, file tree and sessions dashboard in their panels."
 (defvar treemacs-missing-project-action)
 (setq treemacs-missing-project-action 'remove)
 
+(defun my/agent--treemacs-find-file-node-a (find-node path &optional project)
+  "Skip stale file node lookups when PATH has no PROJECT in this tree."
+  ;; Filewatch timers and Git sentinels can revisit a path after its project
+  ;; has gone away. Treemacs otherwise dereferences the missing project.
+  (when-let* ((project (or project (treemacs--find-project-for-path path))))
+    (funcall find-node path project)))
+
+(after! treemacs
+  (advice-add 'treemacs-find-file-node :around #'my/agent--treemacs-find-file-node-a))
+
 ;; Saved layouts leave out side windows (see sessions.el), so redraw the
 ;; panels whenever a task or home workspace becomes current.
 (defun my/agent-ensure-layout-h (&optional type)
@@ -1133,8 +1144,9 @@ Switch the agent to plan mode (its mode setting), so it doesn't edit main."
   (require 'magit)
   (let* ((root (my/agent--repo-root))
          (default-directory root)
-         (workspace (format "%s:%s" (my/agent--repo-name root)
-                            (or (magit-get-current-branch) "home")))
+         (workspace (or (my/agent--workspace-for root)
+                        (format "%s:%s" (my/agent--repo-name root)
+                                (or (magit-get-current-branch) "home"))))
          ;; Opening a project already made a workspace named after it: turn
          ;; that one into the home workspace instead of adding a second.
          (plain (file-name-nondirectory (directory-file-name root)))
@@ -1162,27 +1174,13 @@ Switch the agent to plan mode (its mode setting), so it doesn't edit main."
     (find-file (expand-file-name "notes.org" my/agent-scratch-dir))
     (my/agent--start-in my/agent-scratch-dir)))
 
-(defun my/agent--close-workspace (name)
-  "Kill workspace NAME and land in the previous one with its layout intact.
-`+workspace/kill' replaces the selected window's buffer with the Doom
-dashboard when it isn't a file buffer, which wrecks an agent or sessions
-dashboard window."
-  (let ((next (or (and (+workspace-exists-p +workspace--last)
-                       (not (equal +workspace--last name))
-                       +workspace--last)
-                  (car (remove name (+workspace-list-names))))))
-    (if (not next)
-        (+workspace/kill name)
-      (+workspace-kill name)
-      (+workspace-switch next)
-      (when (my/agent--workspace-dir)
-        (my/agent--ensure-layout)))))
-
 (defun my/agent--yes-p (prompt)
   "Ask PROMPT, yes by default: RET or y is yes, n is no."
   (let ((read-char-choice-use-read-key t))
     (memq (read-char-choice (concat prompt " [Y/n] ") '(?y ?Y ?n ?N ?\r))
           '(?y ?Y ?\r))))
+
+(defvar +workspaces-main)
 
 (defun my/agent-finish ()
   "Finish the current task after merging it.
@@ -1191,51 +1189,67 @@ The task file stays in the main repo's task folder."
   (interactive)
   (require 'magit)
   (let* ((dir (my/agent--current-dir))
-         (default-directory dir)
-         (main (my/agent--repo-root))
-         (branch (magit-get-current-branch))
+         (main (let ((default-directory dir)) (my/agent--repo-root)))
          (workspace (+workspace-current-name))
-         (merged nil))
+         (next (or (and (+workspace-exists-p +workspace--last)
+                        (not (equal +workspace--last workspace))
+                        +workspace--last)
+                   (car (remove workspace (+workspace-list-names)))
+                   +workspaces-main))
+         branch head merged)
     (when (file-equal-p dir main)
       (user-error "This is the main checkout, not a task worktree"))
-    ;; The linked task file is just a symlink; the real file stays in main.
-    (let ((untracked (cl-remove-if
-                      (lambda (f) (file-symlink-p (expand-file-name f dir)))
-                      (magit-untracked-files))))
+    (when (or (+workspace--protected-p workspace)
+              (remq (selected-frame) (persp-frames-with-persp (get-frame-persp))))
+      (user-error "Can't close workspace %s" workspace))
+    (let ((task (my/agent--task-file dir)))
+      (dolist (buffer (buffer-list))
+        (when-let* ((file (buffer-file-name buffer))
+                    ((buffer-modified-p buffer))
+                    ((or (string-prefix-p (file-name-as-directory dir) file)
+                         (and task (file-equal-p task file)))))
+          (user-error "Save or discard changes to %s first" (buffer-name buffer)))))
+    (let ((default-directory dir))
       (let ((changed (delete-dups (append (magit-staged-files)
                                           (magit-unstaged-files)
-                                          untracked))))
+                                          (magit-untracked-files)))))
         (when changed
           (user-error "Commit or discard first (SPC j g): %s"
-                      (string-join changed ", ")))))
+                      (string-join changed ", "))))
+      (setq branch (magit-get-current-branch)
+            head (magit-rev-parse "HEAD")))
     ;; Merged means: in the main checkout, or in its upstream as last fetched
     ;; (a PR merged on GitHub that hasn't been pulled yet).
-    (let ((targets (let ((default-directory main))
-                     (my/agent--fetch)
-                     (delq nil (list (magit-rev-parse "HEAD")
-                                     (magit-git-string "rev-parse" "--verify"
-                                                       "--quiet" "@{upstream}"))))))
-      (setq merged (seq-some #'my/agent--merged-p targets))
-      (unless merged
-        (unless (y-or-n-p (format "%s is not merged into the main checkout or its upstream. Remove anyway? "
-                                  branch))
-          (user-error "Cancelled"))))
-    (unless (my/agent--yes-p (format "Stop the agent and remove worktree %s?" dir))
+    (let ((default-directory main))
+      (my/agent--fetch)
+      (setq merged (or (my/agent--merged-p "HEAD" head)
+                       (when-let* ((upstream (magit-rev-parse "@{upstream}")))
+                         (my/agent--merged-p upstream head)))))
+    (unless (y-or-n-p
+             (format "Finish %s: stop agent and remove worktree%s? " workspace
+                     (cond ((and merged branch) (format ", delete branch %s" branch))
+                           (branch (format ", keep unmerged branch %s" branch))
+                           ((not merged) " (detached HEAD is unmerged)")
+                           (t ""))))
       (user-error "Cancelled"))
+    ;; Tear down the watcher and leave the worktree before deleting its directory.
     (my/agent--stop (append (my/agent--session-buffers dir)
                             (my/agent--buffers dir nil)))
-    (dolist (link (directory-files dir t "\\.org\\'"))
-      (when (file-symlink-p link) (delete-file link)))
-    (let ((default-directory main))
-      (unless (zerop (magit-call-git "worktree" "remove" dir))
-        (user-error "git worktree remove failed; see the *magit-process* buffer"))
-      (when (and branch (my/agent--yes-p (format "Also delete branch %s?" branch)))
-        ;; Git's own -d refuses a squash-merged branch; force it once we
-        ;; know the work is on main.
-        (unless (zerop (magit-call-git "branch" (if merged "-D" "-d") branch))
-          (message "Branch %s not deleted (not fully merged?); use Magit b x" branch))))
-    (my/agent--close-workspace workspace)
-    (message "Task %s finished" workspace)))
+    (when-let* ((tree (and (featurep 'treemacs) (treemacs-get-local-buffer))))
+      (kill-buffer tree))
+    (+workspace-switch next t)
+    (unless (let ((default-directory main))
+              (zerop (magit-call-git "worktree" "remove" dir)))
+      (+workspace-switch workspace)
+      (user-error "git worktree remove failed; see the Magit process buffer"))
+    (+workspace-kill workspace)
+    ;; Git's -d refuses squash merges. Delete only the tip we checked.
+    (let* ((default-directory main)
+           (deleted (and merged branch
+                         (equal head (magit-rev-parse (concat "refs/heads/" branch)))
+                         (zerop (magit-call-git "branch" "-D" branch)))))
+      (message "Task %s finished%s" workspace
+               (if (and branch (not deleted)) (format "; kept branch %s" branch) "")))))
 
 (defun my/ask (question)
   "Ask QUESTION once, without a session. The answer shows in *ask*.

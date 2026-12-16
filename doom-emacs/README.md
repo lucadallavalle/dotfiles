@@ -58,10 +58,10 @@ It leaves alone: splits and extra file windows, any other buffer in a file windo
 
 ## A task, start to finish
 
-1. `SPC j n` from any file in the repo: it fetches and, if the main checkout is behind, offers to pull; then pick the start point, name the branch, say `y` to the task file.
+1. `SPC j n` from any file in the repo: enter a task name. The branch and worktree use that name in kebab case. The task starts from the fetched upstream if it can fast-forward the main checkout, otherwise from local HEAD.
 2. In the task file, write the request under a heading and press `C-c C-c` in it. For questions only, set the agent's mode to `plan` first.
 3. Review with `SPC j g`. Merge from the main checkout: `SPC j h`, `SPC g g`, `m m`.
-4. `SPC j f` in the task workspace.
+4. `SPC j f` in the task workspace: confirm once to remove the worktree. Merged branches are deleted; unmerged branches are kept.
 
 After a daemon restart the task and home workspaces, agents (with their conversations), trees and dashboard come back by themselves.
 
