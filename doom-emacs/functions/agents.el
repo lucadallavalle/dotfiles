@@ -31,6 +31,7 @@
 (require 'cl-lib)
 (require 'seq)
 (require 'map)
+(require 'server)
 
 (defvar my/agent-scratch-dir (expand-file-name "~/scratch/")
   "Folder used by the throwaway scratch agent.")
@@ -769,17 +770,21 @@ docker exec -it -e TERM=xterm-256color -e \"DOOM_AGENT_CLIENT=$client_dir\" -u u
 
 (defun my/agent--server-visit (workspace)
   "Open the live server terminal at WORKSPACE, or at the server dashboard."
-  (let ((default-directory (expand-file-name "~/")))
-    (set-process-query-on-exit-flag
-     (start-process
-      "agent-server-terminal" nil "konsole" "--hold" "-e"
-      "ssh" "-t" "-o" "ConnectTimeout=5" my/agent-dashboard-server-host
-      (my/agent--server-command
-       `(if (and ,workspace (+workspace-exists-p ,workspace))
-            (progn (+workspace-switch ,workspace) (my/agent--ensure-layout))
-          (select-window (my/agent-dashboard-show)))
-       t))
-     nil)))
+  (let ((default-directory (expand-file-name "~/"))
+        ;; The daemon can start before the graphical session.
+        (environment (or (frame-parameter nil 'environment) process-environment)))
+    (server-with-environment environment
+        '("DISPLAY" "WAYLAND_DISPLAY" "XAUTHORITY" "QT_QPA_PLATFORM")
+      (set-process-query-on-exit-flag
+       (start-process
+        "agent-server-terminal" nil "konsole" "--hold" "-e"
+        "ssh" "-t" "-o" "ConnectTimeout=5" my/agent-dashboard-server-host
+        (my/agent--server-command
+         `(if (and ,workspace (+workspace-exists-p ,workspace))
+              (progn (+workspace-switch ,workspace) (my/agent--ensure-layout))
+            (select-window (my/agent-dashboard-show)))
+         t))
+       nil))))
 
 (defun my/agent--dashboard-local-id ()
   "Return the local row ID at point, or explain why it cannot be used."
