@@ -553,16 +553,40 @@ worktree."
                 (when-let* ((buf (cdar row))) (buffer-name buf)))))
     (my/agent--dashboard-entries)))
 
+(defconst my/agent--server-terminal-script
+  "container=$1
+client_dir=$(docker exec -u user \"$container\" mktemp -d /tmp/doom-agent-client.XXXXXXXX) || exit
+cleanup() {
+    docker exec -u user \"$container\" sh -c '
+        if [ -f \"$1/pid\" ] && read -r pid < \"$1/pid\" &&
+            grep -zFxq \"DOOM_AGENT_CLIENT=$1\" \"/proc/$pid/environ\"; then
+            kill -TERM \"$pid\"
+        fi
+        rm -f -- \"$1/pid\"
+        rmdir -- \"$1\"
+    ' sh \"$client_dir\" </dev/null >/dev/null 2>&1
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 143' TERM
+docker exec -it -e TERM=xterm-256color -e \"DOOM_AGENT_CLIENT=$client_dir\" -u user \"$container\" sh -c '
+    printf \"%s\\n\" \"$$\" > \"$DOOM_AGENT_CLIENT/pid\" || exit
+    exec emacsclient --alternate-editor=false --tty --suppress-output --eval \"$1\"
+' sh \"$2\""
+  "Run one terminal client and clean it up when the SSH terminal closes.")
+
 (defun my/agent--server-command (form &optional tty)
   "Build the remote command to evaluate FORM, allocating a terminal if TTY."
-  (let ((print-escape-newlines t))
+  (let* ((print-escape-newlines t)
+         (expression (shell-quote-argument (prin1-to-string form) t)))
     (concat "containers=$(docker ps -q --filter label=com.docker.compose.service=agent-worker) || exit; "
             "set -- $containers; "
             "[ \"$#\" -eq 1 ] || { echo 'Expected one running agent-worker container' >&2; exit 1; }; "
-            "exec docker exec " (if tty "-it -e TERM=xterm-256color " "") "-u user \"$1\" "
-            "emacsclient --alternate-editor=false "
-            (if tty "--tty --suppress-output " "--quiet ")
-            "--eval " (shell-quote-argument (prin1-to-string form) t))))
+            (if tty
+                (concat "exec sh -c " (shell-quote-argument my/agent--server-terminal-script t)
+                        " sh \"$1\" " expression)
+              (concat "exec docker exec -u user \"$1\" "
+                      "emacsclient --alternate-editor=false --quiet --eval " expression)))))
 
 (defun my/agent--server-read-snapshot ()
   "Read and validate the plain rows returned by the snapshot command."
@@ -1364,9 +1388,13 @@ The task file stays in the main repo's task folder."
          branch head merged)
     (when (file-equal-p dir main)
       (user-error "This is the main checkout, not a task worktree"))
-    (when (or (+workspace--protected-p workspace)
-              (remq (selected-frame) (persp-frames-with-persp (get-frame-persp))))
+    (when (+workspace--protected-p workspace)
       (user-error "Can't close workspace %s" workspace))
+    (when-let* ((others (seq-filter #'frame-live-p
+                                    (remq (selected-frame)
+                                          (persp-frames-with-persp (get-frame-persp))))))
+      (user-error "Workspace %s is open in %d other Emacs frame(s); switch them away or close them with C-x 5 0 first"
+                  workspace (length others)))
     (let ((task (my/agent--task-file dir)))
       (dolist (buffer (buffer-list))
         (when-let* ((file (buffer-file-name buffer))
