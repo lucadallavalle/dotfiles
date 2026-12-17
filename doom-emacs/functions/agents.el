@@ -547,11 +547,14 @@ worktree."
   ;; Use the running daemon's local rows; only send plain display data back.
   '(mapcar
     (lambda (row)
-      (let ((cols (cadr row)))
+      (let* ((cols (cadr row))
+             (idle (aref cols 3)))
         (vector (get-text-property 0 'my/agent-workspace (aref cols 0))
                 (substring-no-properties (aref cols 1))
                 (substring-no-properties (aref cols 2))
-                (when-let* ((buf (cdar row))) (buffer-name buf)))))
+                (when-let* ((buf (cdar row))) (buffer-name buf))
+                (substring-no-properties idle)
+                (get-text-property 0 'my/agent-idle-order idle))))
     (my/agent--dashboard-entries)))
 
 (defconst my/agent--server-terminal-script
@@ -600,7 +603,8 @@ docker exec -it -e TERM=xterm-256color -e \"DOOM_AGENT_CLIENT=$client_dir\" -u u
                   (lambda (row)
                     (pcase row
                       (`[,(or 'nil (pred stringp)) ,(pred stringp)
-                         ,(pred stringp) ,(or 'nil (pred stringp))] t)))
+                         ,(pred stringp) ,(or 'nil (pred stringp))
+                         ,(pred stringp) ,(pred numberp)] t)))
                   rows))
       (error "Invalid agent snapshot"))
     rows))
@@ -657,13 +661,14 @@ docker exec -it -e TERM=xterm-256color -e \"DOOM_AGENT_CLIENT=$client_dir\" -u u
                     "" "" "" ""))
       (when (consp my/agent--server-snapshot)
         (mapcar
-         (pcase-lambda (`[,workspace ,label ,status ,agent])
-           (list (list 'server workspace (unless workspace agent))
-                 (vector " " (replace-regexp-in-string "[\r\n]" " " (or workspace label))
-                         (my/agent--dashboard-status status)
-                         (propertize " " 'my/agent-idle-order 1.0e+INF)
-                         my/agent-dashboard-server-host
-                         (replace-regexp-in-string "[\r\n]" " " (or agent "")))))
+         (lambda (row)
+           (seq-let (workspace label status agent idle sort-key) row
+             (list (list 'server workspace (unless workspace agent))
+                   (vector " " (replace-regexp-in-string "[\r\n]" " " (or workspace label))
+                           (my/agent--dashboard-status status)
+                           (propertize (or idle " ") 'my/agent-idle-order (or sort-key 1.0e+INF))
+                           my/agent-dashboard-server-host
+                           (replace-regexp-in-string "[\r\n]" " " (or agent ""))))))
          my/agent--server-snapshot))))))
 
 (defun my/agent--dashboard-section (id)
