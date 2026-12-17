@@ -463,6 +463,12 @@ worktree."
 
 (defvar my/agent-dashboard-buffer-name "*Agents*")
 
+(defvar my/agent-dashboard-server-host (unless (file-exists-p "/.dockerenv") "hetz")
+  "SSH host for the server section, or nil inside the worker.")
+
+(defvar my/agent--server-snapshot 'loading)
+(defvar my/agent--server-request nil)
+
 (defvar-local my/agent-dashboard-pinned nil
   "Non-nil if this agent without a workspace is pinned in the dashboard.")
 
@@ -519,23 +525,165 @@ worktree."
     (list (cons dir buf)
           (vector (propertize (if pinned "*" " ") 'my/agent-workspace workspace)
                   (my/agent--dashboard-workspace-label workspace dir)
-                  (propertize (symbol-name status) 'face
-                              (pcase status
-                                ('blocked 'warning)
-                                ((or 'exited 'failed) 'error)
-                                ('busy 'success)
-                                (_ 'shadow)))
+                  (my/agent--dashboard-status (symbol-name status))
                   (propertize (cond ((null idle) " ")
                                     ((< idle 3600) (format "%dm" (/ idle 60)))
                                     (t (format "%dh" (/ idle 3600))))
                               'my/agent-idle-order sort-key)
+                  "Local"
                   (if buf (buffer-name buf) (abbreviate-file-name dir))))))
+
+(defun my/agent--dashboard-status (status)
+  "Return the dashboard label for the STATUS string."
+  (propertize status 'face
+              (pcase status
+                ("blocked" 'warning)
+                ((or "exited" "failed") 'error)
+                ("busy" 'success)
+                (_ 'shadow))))
+
+(defconst my/agent--server-snapshot-form
+  ;; Use the running daemon's local rows; only send plain display data back.
+  '(mapcar
+    (lambda (row)
+      (let ((cols (cadr row)))
+        (vector (get-text-property 0 'my/agent-workspace (aref cols 0))
+                (substring-no-properties (aref cols 1))
+                (substring-no-properties (aref cols 2))
+                (when-let* ((buf (cdar row))) (buffer-name buf)))))
+    (my/agent--dashboard-entries)))
+
+(defconst my/agent--server-terminal-script
+  "container=$1
+client_dir=$(docker exec -u user \"$container\" mktemp -d /tmp/doom-agent-client.XXXXXXXX) || exit
+cleanup() {
+    docker exec -u user \"$container\" sh -c '
+        if [ -f \"$1/pid\" ] && read -r pid < \"$1/pid\" &&
+            grep -zFxq \"DOOM_AGENT_CLIENT=$1\" \"/proc/$pid/environ\"; then
+            kill -TERM \"$pid\"
+        fi
+        rm -f -- \"$1/pid\"
+        rmdir -- \"$1\"
+    ' sh \"$client_dir\" </dev/null >/dev/null 2>&1
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 143' TERM
+docker exec -it -e TERM=xterm-256color -e \"DOOM_AGENT_CLIENT=$client_dir\" -u user \"$container\" sh -c '
+    printf \"%s\\n\" \"$$\" > \"$DOOM_AGENT_CLIENT/pid\" || exit
+    exec emacsclient --alternate-editor=false --tty --suppress-output --eval \"$1\"
+' sh \"$2\""
+  "Run one terminal client and clean it up when the SSH terminal closes.")
+
+(defun my/agent--server-command (form &optional tty)
+  "Build the remote command to evaluate FORM, allocating a terminal if TTY."
+  (let* ((print-escape-newlines t)
+         (expression (shell-quote-argument (prin1-to-string form) t)))
+    (concat "containers=$(docker ps -q --filter label=com.docker.compose.service=agent-worker) || exit; "
+            "set -- $containers; "
+            "[ \"$#\" -eq 1 ] || { echo 'Expected one running agent-worker container' >&2; exit 1; }; "
+            (if tty
+                (concat "exec sh -c " (shell-quote-argument my/agent--server-terminal-script t)
+                        " sh \"$1\" " expression)
+              (concat "exec docker exec -u user \"$1\" "
+                      "emacsclient --alternate-editor=false --quiet --eval " expression)))))
+
+(defun my/agent--server-read-snapshot ()
+  "Read and validate the plain rows returned by the snapshot command."
+  (goto-char (point-min))
+  (let* ((read-circle nil)
+         (rows (read (current-buffer))))
+    (skip-chars-forward " \t\r\n")
+    (unless (and (eobp) (proper-list-p rows)
+                 (seq-every-p
+                  (lambda (row)
+                    (pcase row
+                      (`[,(or 'nil (pred stringp)) ,(pred stringp)
+                         ,(pred stringp) ,(or 'nil (pred stringp))] t)))
+                  rows))
+      (error "Invalid agent snapshot"))
+    rows))
+
+(defun my/agent--server-finish (process _event)
+  "Store the result of the completed snapshot PROCESS and redraw the dashboard."
+  (when (memq (process-status process) '(exit signal))
+    (unwind-protect
+        (when (eq process my/agent--server-request)
+          (setq my/agent--server-request nil
+                my/agent--server-snapshot
+                (if (zerop (process-exit-status process))
+                    (condition-case nil
+                        (with-current-buffer (process-buffer process)
+                          (my/agent--server-read-snapshot))
+                      (error 'unavailable))
+                  'unavailable))
+          (my/agent--dashboard-redraw))
+      (when-let* ((output (process-buffer process)))
+        (kill-buffer output)))))
+
+(defun my/agent--server-fetch ()
+  "Start a bounded, asynchronous snapshot request unless one is pending."
+  (when (and my/agent-dashboard-server-host (not my/agent--server-request))
+    (let ((output (generate-new-buffer " *Agent server snapshot*"))
+          (default-directory (expand-file-name "~/")))
+      (condition-case nil
+          (setq my/agent--server-request
+                (make-process
+                 :name "agent-server-snapshot" :buffer output
+                 :command (list "timeout" "8s" "ssh" "-qT"
+                                "-o" "BatchMode=yes" "-o" "ConnectTimeout=5"
+                                my/agent-dashboard-server-host
+                                (my/agent--server-command my/agent--server-snapshot-form))
+                 :coding 'utf-8-unix :connection-type 'pipe :noquery t
+                 :sentinel #'my/agent--server-finish))
+        (file-error
+         (kill-buffer output)
+         (setq my/agent--server-snapshot 'unavailable))))))
+
+(defun my/agent--dashboard-all-entries ()
+  "Return local rows followed by the server section and its snapshot rows."
+  (append
+   (my/agent--dashboard-entries)
+   (when my/agent-dashboard-server-host
+     (cons
+      (list 'server-heading
+            (vector " " (format "Server (%s)%s" my/agent-dashboard-server-host
+                                (pcase my/agent--server-snapshot
+                                  ('loading " — Loading…")
+                                  ('unavailable " — Unavailable")
+                                  ('nil " — No jobs")
+                                  (_ "")))
+                    "" "" "" ""))
+      (when (consp my/agent--server-snapshot)
+        (mapcar
+         (pcase-lambda (`[,workspace ,label ,status ,agent])
+           (list (list 'server workspace (unless workspace agent))
+                 (vector " " (replace-regexp-in-string "[\r\n]" " " (or workspace label))
+                         (my/agent--dashboard-status status)
+                         (propertize " " 'my/agent-idle-order 1.0e+INF)
+                         my/agent-dashboard-server-host
+                         (replace-regexp-in-string "[\r\n]" " " (or agent "")))))
+         my/agent--server-snapshot))))))
+
+(defun my/agent--dashboard-section (id)
+  "Return the display order of the section containing ID."
+  (cond ((eq id 'server-heading) 1)
+        ((eq (car-safe id) 'server) 2)
+        (t 0)))
 
 (defun my/agent--dashboard-less-p (column a b)
   "Compare dashboard rows A and B by COLUMN, keeping pinned rows first."
-  (let* ((cols-a (cadr a))
-         (cols-b (cadr b))
-         (pinned-a (equal (aref cols-a 0) "*"))
+  (let* ((section-a (my/agent--dashboard-section (car a)))
+         (section-b (my/agent--dashboard-section (car b))))
+    (cond
+     ((/= section-a section-b)
+      (if (cdr tabulated-list-sort-key) (> section-a section-b) (< section-a section-b)))
+     ((eq (car a) 'server-heading) nil)
+     (t (my/agent--dashboard-columns-less-p column (cadr a) (cadr b))))))
+
+(defun my/agent--dashboard-columns-less-p (column cols-a cols-b)
+  "Compare COLS-A and COLS-B by COLUMN, keeping pinned rows first."
+  (let* ((pinned-a (equal (aref cols-a 0) "*"))
          (pinned-b (equal (aref cols-b 0) "*"))
          (value-a (aref cols-a column))
          (value-b (aref cols-b column)))
@@ -549,41 +697,60 @@ worktree."
      (t (string< value-a value-b)))))
 
 (defun my/agent--dashboard-print-row (id columns)
-  "Print a row, adding a small gap at the end of the pinned group."
-  (when-let* (((and (not (bobp)) (not (equal (aref columns 0) "*"))))
-              (previous (tabulated-list-get-entry (1- (point))))
-              ((equal (aref previous 0) "*")))
-    (put-text-property (1- (point)) (point) 'line-spacing 0.4))
-  (tabulated-list-print-entry id columns))
+  "Print a row, adding space after pinned rows and before the server heading."
+  (if (eq id 'server-heading)
+      (progn
+        (unless (bobp)
+          (put-text-property (1- (point)) (point) 'line-spacing 0.4))
+        (insert (propertize (concat " " (aref columns 1) "\n") 'face 'bold
+                            'tabulated-list-id id)))
+    (when-let* (((and (not (bobp)) (not (equal (aref columns 0) "*"))))
+                (previous (tabulated-list-get-entry (1- (point))))
+                ((equal (aref previous 0) "*")))
+      (put-text-property (1- (point)) (point) 'line-spacing 0.4))
+    (tabulated-list-print-entry id columns)))
+
+(defconst my/agent--dashboard-format
+  `[(" " 1 nil)
+    ("Workspace" 34 ,(apply-partially #'my/agent--dashboard-less-p 1))
+    ("Status" 8 ,(apply-partially #'my/agent--dashboard-less-p 2))
+    ("Idle" 5 ,(apply-partially #'my/agent--dashboard-less-p 3))
+    ("Server" 6 nil)
+    ("Agent" 0 nil)])
 
 (define-derived-mode my/agent-dashboard-mode tabulated-list-mode "Agents"
   "Agents of all workspaces. RET visits, p pins, x stops, D opens Magit."
-  (setq tabulated-list-format
-        `[(" " 1 nil)
-          ("Workspace" 34 ,(apply-partially #'my/agent--dashboard-less-p 1))
-          ("Status" 8 ,(apply-partially #'my/agent--dashboard-less-p 2))
-          ("Idle" 5 ,(apply-partially #'my/agent--dashboard-less-p 3))
-          ("Agent" 0 nil)]
+  (setq tabulated-list-format my/agent--dashboard-format
         tabulated-list-sort-key '("Idle" . nil)
-        tabulated-list-entries #'my/agent--dashboard-entries
         tabulated-list-printer #'my/agent--dashboard-print-row
         tabulated-list-padding 1)
   (tabulated-list-init-header))
 
+(defun my/agent--dashboard-redraw ()
+  "Redraw the dashboard from the local rows and the latest server snapshot."
+  (when-let* ((buf (get-buffer my/agent-dashboard-buffer-name)))
+    (with-current-buffer buf
+      (when (derived-mode-p 'my/agent-dashboard-mode)
+        ;; A dashboard buffer can outlive a live reload of this file.
+        (unless (= (length tabulated-list-format) (length my/agent--dashboard-format))
+          (setq tabulated-list-format my/agent--dashboard-format)
+          (tabulated-list-init-header))
+        (setq tabulated-list-entries #'my/agent--dashboard-all-entries)
+        (tabulated-list-print t)))))
+
 (defun my/agent-dashboard-refresh ()
   "Refresh the sessions dashboard, keeping point."
   (interactive)
-  (when-let* ((buf (get-buffer my/agent-dashboard-buffer-name)))
-    (with-current-buffer buf
-      (tabulated-list-print t))))
+  (my/agent--server-fetch)
+  (my/agent--dashboard-redraw))
 
 (defun my/agent-dashboard-show ()
   "Show and refresh the sessions dashboard here, without selecting it."
   (let ((buf (get-buffer-create my/agent-dashboard-buffer-name)))
     (with-current-buffer buf
       (unless (derived-mode-p 'my/agent-dashboard-mode)
-        (my/agent-dashboard-mode))
-      (tabulated-list-print t))
+        (my/agent-dashboard-mode)))
+    (my/agent-dashboard-refresh)
     (save-selected-window
       (display-buffer buf '((display-buffer-reuse-window
                              display-buffer-in-side-window)
@@ -600,24 +767,48 @@ worktree."
       (delete-window win)
     (select-window (my/agent-dashboard-show))))
 
+(defun my/agent--server-visit (workspace)
+  "Open the live server terminal at WORKSPACE, or at the server dashboard."
+  (let ((default-directory (expand-file-name "~/")))
+    (set-process-query-on-exit-flag
+     (start-process
+      "agent-server-terminal" nil "konsole" "--hold" "-e"
+      "ssh" "-t" "-o" "ConnectTimeout=5" my/agent-dashboard-server-host
+      (my/agent--server-command
+       `(if (and ,workspace (+workspace-exists-p ,workspace))
+            (progn (+workspace-switch ,workspace) (my/agent--ensure-layout))
+          (select-window (my/agent-dashboard-show)))
+       t))
+     nil)))
+
+(defun my/agent--dashboard-local-id ()
+  "Return the local row ID at point, or explain why it cannot be used."
+  (let ((id (tabulated-list-get-id)))
+    (pcase (my/agent--dashboard-section id)
+      (1 (user-error "No agent here"))
+      (2 (user-error "Use RET to manage this job in the server Emacs"))
+      (_ (or id (user-error "No agent here"))))))
+
 (defun my/agent-dashboard-visit ()
   "Jump to the workspace and agent of the row at point."
   (interactive)
-  (pcase-let ((`(,dir . ,buf) (or (tabulated-list-get-id)
-                                  (user-error "No agent here"))))
-    (if-let* ((name (my/agent--workspace-for dir)))
-        (progn
-          (+workspace-switch name)
-          (my/agent--ensure-layout)
-          (when-let* ((win (and buf (get-buffer-window buf))))
-            (select-window win)))
-      (when buf
-        (select-window (my/agent--show-agent buf))))))
+  (if (eq (car-safe (tabulated-list-get-id)) 'server)
+      (my/agent--server-visit (cadr (tabulated-list-get-id)))
+    (pcase-let ((`(,dir . ,buf) (my/agent--dashboard-local-id)))
+      (if-let* ((name (my/agent--workspace-for dir)))
+          (progn
+            (+workspace-switch name)
+            (my/agent--ensure-layout)
+            (when-let* ((win (and buf (get-buffer-window buf))))
+              (select-window win)))
+        (when buf
+          (select-window (my/agent--show-agent buf)))))))
 
 (defun my/agent-dashboard-toggle-pin ()
   "Pin or unpin the dashboard row at point."
   (interactive)
-  (let* ((entry (or (tabulated-list-get-entry) (user-error "No agent here")))
+  (let* ((id (my/agent--dashboard-local-id))
+         (entry (tabulated-list-get-entry))
          (marker (aref entry 0))
          (workspace (get-text-property 0 'my/agent-workspace marker))
          (pinned (not (equal marker "*"))))
@@ -626,7 +817,7 @@ worktree."
           (unless (perspective-p persp)
             (user-error "Workspace no longer exists"))
           (set-persp-parameter 'my/agent-dashboard-pinned pinned persp))
-      (let ((buf (cdr (tabulated-list-get-id))))
+      (let ((buf (cdr id)))
         (unless (buffer-live-p buf)
           (user-error "Agent buffer no longer exists"))
         (with-current-buffer buf
@@ -636,8 +827,7 @@ worktree."
 (defun my/agent-dashboard-stop ()
   "Stop the agent of the row at point; its conversation is kept."
   (interactive)
-  (pcase-let ((`(,dir . ,buf) (or (tabulated-list-get-id)
-                                  (user-error "No agent here"))))
+  (pcase-let ((`(,dir . ,buf) (my/agent--dashboard-local-id)))
     (unless buf (user-error "No agent runs in %s" dir))
     (when (y-or-n-p (format "Stop %s? " (buffer-name buf)))
       (my/agent--stop (list buf))
@@ -646,8 +836,7 @@ worktree."
 (defun my/agent-dashboard-magit ()
   "Open Magit for the checkout of the row at point."
   (interactive)
-  (magit-status-setup-buffer (car (or (tabulated-list-get-id)
-                                      (user-error "No agent here")))))
+  (magit-status-setup-buffer (car (my/agent--dashboard-local-id))))
 
 (map! :map my/agent-dashboard-mode-map
       :n "RET" #'my/agent-dashboard-visit
@@ -1199,9 +1388,13 @@ The task file stays in the main repo's task folder."
          branch head merged)
     (when (file-equal-p dir main)
       (user-error "This is the main checkout, not a task worktree"))
-    (when (or (+workspace--protected-p workspace)
-              (remq (selected-frame) (persp-frames-with-persp (get-frame-persp))))
+    (when (+workspace--protected-p workspace)
       (user-error "Can't close workspace %s" workspace))
+    (when-let* ((others (seq-filter #'frame-live-p
+                                    (remq (selected-frame)
+                                          (persp-frames-with-persp (get-frame-persp))))))
+      (user-error "Workspace %s is open in %d other Emacs frame(s); switch them away or close them with C-x 5 0 first"
+                  workspace (length others)))
     (let ((task (my/agent--task-file dir)))
       (dolist (buffer (buffer-list))
         (when-let* ((file (buffer-file-name buffer))
