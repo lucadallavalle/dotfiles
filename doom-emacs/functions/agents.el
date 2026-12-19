@@ -986,6 +986,16 @@ the Org file that opens next to the agent."
 (defvar my/agent-dispatch-prefix "dispatch-"
   "Prefix of the worktree folders `my/agent-task-start' creates.")
 
+(defvar my/session-worker-p
+  (and (daemonp)
+       (file-exists-p "/.dockerenv")
+       (member (downcase (or (getenv "AGENT_DISPATCH_ENABLED") ""))
+               '("true" "yes" "1")))
+  "Non-nil in the dispatch-enabled worker daemon.")
+
+(defvar my/session-worker-restored-p nil
+  "Non-nil after the worker's saved workspaces are ready.")
+
 (defvar my/agent-dispatch-idle-hours 3
   "Hours an idle dispatched agent must be untouched to count as finished.
 More than the 2 h after which an idle `watch-pr' ends by itself.")
@@ -1016,6 +1026,8 @@ also when resumed. Signal an error, after removing what was made, when the
 agent doesn't start. Return the workspace name. agentfiles dispatch calls
 it through emacsclient, passing REPO and PROMPT in `server-eval-args-left'
 \(see README.md)."
+  (when (and my/session-worker-p (not my/session-worker-restored-p))
+    (error "The worker's saved workspaces have not been restored"))
   (require 'magit)
   (unless (member permission-mode '(nil "auto"))
     (error "Unsupported permission mode %s (only \"auto\")" permission-mode))

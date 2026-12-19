@@ -11,7 +11,35 @@ The delay lets the dashboard draw first, so it doesn't cover the session."
    0.5 nil
    #'doom-load-session))
 
-(add-hook 'server-after-make-frame-hook #'my/restore-session-once)
+(defun my/session-restore-worker ()
+  "Restore the worker's workspaces and resume their agents without a client."
+  (unless my/session-worker-restored-p
+    (condition-case err
+        (let ((file (doom-session-file))
+              (enable-local-variables :safe)
+              (enable-local-eval nil))
+          (unless persp-mode (persp-mode 1))
+          (when (and (file-exists-p file)
+                     (not (persp-load-state-from-file file)))
+            (error "Could not load %s" file))
+          (dolist (name (+workspace-list-names))
+            (when-let* ((dir (my/agent--workspace-dir name))
+                        ((file-directory-p dir))
+                        ((not (my/agent--session-buffers dir))))
+              (condition-case launch-error
+                  (let ((buf (my/agent--launch dir (my/agent--conversation dir name) t)))
+                    (persp-add-buffer buf (persp-get-by-name name) nil nil))
+                (error
+                 (message "Worker agent %s: %s" name (error-message-string launch-error))))))
+          (setq my/session-worker-restored-p t))
+      (error
+       ;; Don't overwrite the saved state with an empty startup session.
+       (setq persp-auto-save-opt 0)
+       (message "Worker session restore: %s" (error-message-string err))))))
+
+(if my/session-worker-p
+    (add-hook 'emacs-startup-hook #'my/session-restore-worker)
+  (add-hook 'server-after-make-frame-hook #'my/restore-session-once))
 
 ;; Every session load (also SPC q l) brings back the agents and their panels;
 ;; the saved window layouts can't restore them, their buffers are gone.
@@ -69,10 +97,12 @@ persp-mode then shows one of the workspace's buffers instead."
 (defvar my/session-save-timer nil)
 
 (defun my/session-save-quietly ()
-  "Save the session if a client frame is open, without echoing anything."
+  "Save the session quietly on a worker or when a desktop client is open."
   (when (and (bound-and-true-p persp-mode)
-             (seq-some (lambda (frame) (frame-parameter frame 'client))
-                       (frame-list)))
+             (if my/session-worker-p
+                 my/session-worker-restored-p
+               (seq-some (lambda (frame) (frame-parameter frame 'client))
+                         (frame-list))))
     (let ((inhibit-message t))
       (with-demoted-errors "Session save: %S"
         (persp-save-state-to-file (doom-session-file))))))
@@ -80,8 +110,11 @@ persp-mode then shows one of the workspace's buffers instead."
 (when (timerp my/session-save-timer)
   (cancel-timer my/session-save-timer))
 (setq my/session-save-timer
-      (run-with-idle-timer my/session-save-idle-seconds t
-                           #'my/session-save-quietly))
+      (if my/session-worker-p
+          (run-with-timer my/session-save-idle-seconds my/session-save-idle-seconds
+                          #'my/session-save-quietly)
+        (run-with-idle-timer my/session-save-idle-seconds t
+                             #'my/session-save-quietly)))
 
 ;; `doom-save-session' (SPC q s) switches off persp-mode's save on exit for
 ;; the rest of the session; switch it back on.
