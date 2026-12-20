@@ -25,8 +25,14 @@
 ;;
 ;; (setq doom-font (font-spec :family "Fira Code" :size 12 :weight 'semi-light)
 ;;      doom-variable-pitch-font (font-spec :family "Fira Sans" :size 13))
-(setq doom-font (font-spec :family "Fira Code" :size 16 :weight 'regular)
+(setq doom-font (font-spec :family "IBM Plex Mono" :size 16 :weight 'regular)
       doom-variable-pitch-font (font-spec :family "IBM Plex Sans" :size 16))
+
+(after! ligature
+  ;; Agent buffers do not inherit the programming-mode ligatures.
+  (apply #'set-font-ligatures!
+         '(agent-shell-mode agent-shell-viewport-view-mode agent-shell-viewport-edit-mode)
+         (alist-get 'prog-mode +ligatures-alist)))
 ;;
 ;; If you or Emacs can't find your font, use 'M-x describe-font' to look them
 ;; up, `M-x eval-region' to execute elisp code, and 'M-x doom/reload-font' to
