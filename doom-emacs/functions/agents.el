@@ -33,6 +33,9 @@
 (require 'map)
 (require 'server)
 
+(declare-function my/agent-history "history")
+(declare-function my/agent-history-archive "history" (dir))
+
 (defvar my/agent-scratch-dir (expand-file-name "~/scratch/")
   "Folder used by the throwaway scratch agent.")
 
@@ -473,17 +476,37 @@ worktree."
 (defvar-local my/agent-dashboard-pinned nil
   "Non-nil if this agent without a workspace is pinned in the dashboard.")
 
+(defvar-local my/agent-dashboard-cleared nil
+  "Non-nil if this exited agent was removed from the dashboard.")
+
+(defvar-local my/agent--dashboard-id nil
+  "Identity of this agent buffer in server snapshots.")
+
+(defun my/agent--dashboard-buffer-id (buffer)
+  "Return an ID that identifies BUFFER even if its name changes."
+  (with-current-buffer buffer
+    (or my/agent--dashboard-id
+        (setq my/agent--dashboard-id
+              (format "%s:%s:%s" (emacs-pid) (float-time before-init-time)
+                      (gensym "agent-"))))))
+
 (defun my/agent--dashboard-entries ()
   "Return the dashboard's rows: ((DIR . BUFFER) [COLUMNS]) for each agent."
   (let ((rows nil)
         (seen nil))
     (dolist (name (+workspace-list-names))
       (when-let* ((dir (my/agent--workspace-dir name)))
-        (let ((buf (car (my/agent--session-buffers dir))))
+        (let ((buf (car (my/agent--session-buffers dir)))
+              (persp (persp-get-by-name name)))
+          (when (and buf (persp-parameter 'my/agent-dashboard-cleared persp))
+            (set-persp-parameter 'my/agent-dashboard-cleared nil persp))
           (push buf seen)
-          (push (my/agent--dashboard-row name dir buf) rows))))
+          (unless (persp-parameter 'my/agent-dashboard-cleared persp)
+            (push (my/agent--dashboard-row name dir buf) rows)))))
     (dolist (buf (and (featurep 'agent-shell) (agent-shell-buffers)))
-      (unless (memq buf seen)
+      (unless (or (memq buf seen)
+                  (and (buffer-local-value 'my/agent-dashboard-cleared buf)
+                       (not (my/agent--live-p buf))))
         (push (my/agent--dashboard-row
                nil (buffer-local-value 'default-directory buf) buf)
               rows)))
@@ -548,13 +571,16 @@ worktree."
   '(mapcar
     (lambda (row)
       (let* ((cols (cadr row))
-             (idle (aref cols 3)))
+             (idle (aref cols 3))
+             (buf (cdar row)))
         (vector (get-text-property 0 'my/agent-workspace (aref cols 0))
                 (substring-no-properties (aref cols 1))
                 (substring-no-properties (aref cols 2))
-                (when-let* ((buf (cdar row))) (buffer-name buf))
+                (when buf (buffer-name buf))
                 (substring-no-properties idle)
-                (get-text-property 0 'my/agent-idle-order idle))))
+                (get-text-property 0 'my/agent-idle-order idle)
+                (when (and buf (fboundp 'my/agent--dashboard-buffer-id))
+                  (my/agent--dashboard-buffer-id buf)))))
     (my/agent--dashboard-entries)))
 
 (defconst my/agent--server-terminal-script
@@ -602,9 +628,13 @@ docker exec -it -e TERM=xterm-256color -e \"DOOM_AGENT_CLIENT=$client_dir\" -u u
                  (seq-every-p
                   (lambda (row)
                     (pcase row
-                      (`[,(or 'nil (pred stringp)) ,(pred stringp)
-                         ,(pred stringp) ,(or 'nil (pred stringp))
-                         ,(pred stringp) ,(pred numberp)] t)))
+                      ((or `[,(or 'nil (pred stringp)) ,(pred stringp)
+                             ,(pred stringp) ,(or 'nil (pred stringp))
+                             ,(pred stringp) ,(pred numberp)]
+                           `[,(or 'nil (pred stringp)) ,(pred stringp)
+                             ,(pred stringp) ,(or 'nil (pred stringp))
+                             ,(pred stringp) ,(pred numberp)
+                             ,(or 'nil (pred stringp))]) t)))
                   rows))
       (error "Invalid agent snapshot"))
     rows))
@@ -629,21 +659,50 @@ docker exec -it -e TERM=xterm-256color -e \"DOOM_AGENT_CLIENT=$client_dir\" -u u
 (defun my/agent--server-fetch ()
   "Start a bounded, asynchronous snapshot request unless one is pending."
   (when (and my/agent-dashboard-server-host (not my/agent--server-request))
-    (let ((output (generate-new-buffer " *Agent server snapshot*"))
-          (default-directory (expand-file-name "~/")))
+    (let ((output (generate-new-buffer " *Agent server snapshot*")))
       (condition-case nil
           (setq my/agent--server-request
-                (make-process
-                 :name "agent-server-snapshot" :buffer output
-                 :command (list "timeout" "8s" "ssh" "-qT"
-                                "-o" "BatchMode=yes" "-o" "ConnectTimeout=5"
-                                my/agent-dashboard-server-host
-                                (my/agent--server-command my/agent--server-snapshot-form))
-                 :coding 'utf-8-unix :connection-type 'pipe :noquery t
-                 :sentinel #'my/agent--server-finish))
+                (my/agent--server-request "agent-server-snapshot" "8s" output
+                                          my/agent--server-snapshot-form
+                                          #'my/agent--server-finish))
         (file-error
          (kill-buffer output)
          (setq my/agent--server-snapshot 'unavailable))))))
+
+(defun my/agent--server-request (name timeout output form sentinel)
+  "Evaluate FORM on the worker asynchronously, writing its reply to OUTPUT."
+  (let ((default-directory (expand-file-name "~/")))
+    (make-process
+     :name name :buffer output
+     :command (list "timeout" timeout "ssh" "-qT"
+                    "-o" "BatchMode=yes" "-o" "ConnectTimeout=5"
+                    my/agent-dashboard-server-host (my/agent--server-command form))
+     :coding 'utf-8-unix :connection-type 'pipe :noquery t
+     :sentinel sentinel)))
+
+(defun my/agent--server-eval (form callback)
+  "Fetch a data value for FORM and call CALLBACK with it and a success flag."
+  (let ((output (generate-new-buffer " *Agent server reply*")))
+    (condition-case nil
+        (my/agent--server-request
+         "agent-server-eval" "20s" output form
+         (lambda (process _event)
+           (when (memq (process-status process) '(exit signal))
+             (unwind-protect
+                 (let ((result (when (zerop (process-exit-status process))
+                                 (condition-case nil
+                                     (with-current-buffer output
+                                       (goto-char (point-min))
+                                       (let* ((read-circle nil)
+                                              (value (read (current-buffer))))
+                                         (skip-chars-forward " \t\r\n")
+                                         (when (eobp) (cons t value))))
+                                   (error nil)))))
+                   (funcall callback (cdr result) (car result)))
+               (kill-buffer output)))))
+      (file-error
+       (kill-buffer output)
+       (funcall callback nil nil)))))
 
 (defun my/agent--dashboard-all-entries ()
   "Return local rows followed by the server section and its snapshot rows."
@@ -662,12 +721,12 @@ docker exec -it -e TERM=xterm-256color -e \"DOOM_AGENT_CLIENT=$client_dir\" -u u
       (when (consp my/agent--server-snapshot)
         (mapcar
          (lambda (row)
-           (seq-let (workspace label status agent idle sort-key) row
-             (list (list 'server workspace (unless workspace agent))
+           (seq-let (workspace label status agent idle sort-key id) row
+             (list (list 'server workspace (or id (unless workspace agent)))
                    (vector " " (replace-regexp-in-string "[\r\n]" " " (or workspace label))
                            (my/agent--dashboard-status status)
                            (propertize (or idle " ") 'my/agent-idle-order (or sort-key 1.0e+INF))
-                           my/agent-dashboard-server-host
+                           (propertize my/agent-dashboard-server-host 'my/agent-server-id id)
                            (replace-regexp-in-string "[\r\n]" " " (or agent ""))))))
          my/agent--server-snapshot))))))
 
@@ -843,6 +902,61 @@ docker exec -it -e TERM=xterm-256color -e \"DOOM_AGENT_CLIENT=$client_dir\" -u u
       (my/agent--stop (list buf))
       (my/agent-dashboard-refresh))))
 
+(defun my/agent--clear (buf workspace)
+  "Clear exited agent BUF, or stop and clear it if idle, in WORKSPACE."
+  (let ((persp (and workspace (persp-get-by-name workspace))))
+    (unless (buffer-live-p buf)
+      (user-error "No agent on this row"))
+    (if (my/agent--live-p buf)
+        (progn
+          (unless (eq (agent-shell-status :shell-buffer buf) 'ready)
+            (user-error "Only idle or exited agents can be cleared"))
+          (when-let* (((perspective-p persp))
+                      (id (agent-shell-session-id :shell-buffer buf)))
+            (set-persp-parameter 'my/agent-conversation
+                                 (cons (buffer-local-value 'my/agent--backend buf) id)
+                                 persp))
+          (my/agent--stop (list buf))
+          (when (buffer-live-p buf)
+            (user-error "The agent could not be stopped")))
+      (with-current-buffer buf
+        (setq my/agent-dashboard-cleared t)))
+    (when persp
+      (set-persp-parameter 'my/agent-dashboard-cleared t persp))))
+
+(defun my/agent--clear-server-buffer (id)
+  "Clear the agent identified by ID, checking its current state on the worker."
+  (condition-case err
+      (let* ((entry (seq-find (lambda (row)
+                                (when-let* ((buf (cdar row)))
+                                  (equal id (buffer-local-value 'my/agent--dashboard-id buf))))
+                              (my/agent--dashboard-entries)))
+             (buf (cdar entry)))
+        (unless buf
+          (user-error "The server session changed; refresh the dashboard"))
+        (my/agent--clear buf (get-text-property 0 'my/agent-workspace (aref (cadr entry) 0)))
+        "Server agent cleared")
+    (user-error (error-message-string err))))
+
+(defun my/agent-dashboard-clear ()
+  "Clear the selected idle or exited agent, locally or on the worker."
+  (interactive)
+  (let ((entry (tabulated-list-get-entry)))
+    (if (eq (car-safe (tabulated-list-get-id)) 'server)
+        (let ((id (get-text-property 0 'my/agent-server-id (aref entry 4))))
+          (unless (member (aref entry 2) '("ready" "exited"))
+            (user-error "Only idle or exited agents can be cleared"))
+          (unless id
+            (user-error "The worker needs the updated dashboard config; then refresh"))
+          (my/agent--server-eval
+           `(my/agent--clear-server-buffer ,id)
+           (lambda (reply ok)
+             (message "%s" (if (and ok (stringp reply)) reply "Could not clear the server agent"))
+             (my/agent--server-fetch))))
+      (my/agent--clear (cdr (my/agent--dashboard-local-id))
+                       (get-text-property 0 'my/agent-workspace (aref entry 0)))
+      (my/agent--dashboard-redraw))))
+
 (defun my/agent-dashboard-magit ()
   "Open Magit for the checkout of the row at point."
   (interactive)
@@ -851,8 +965,10 @@ docker exec -it -e TERM=xterm-256color -e \"DOOM_AGENT_CLIENT=$client_dir\" -u u
 (map! :map my/agent-dashboard-mode-map
       :n "RET" #'my/agent-dashboard-visit
       :n "gr"  #'my/agent-dashboard-refresh
+      :n "h"   #'my/agent-history
       :n "p"   #'my/agent-dashboard-toggle-pin
       :n "x"   #'my/agent-dashboard-stop
+      :n "C"   #'my/agent-dashboard-clear
       :n "D"   #'my/agent-dashboard-magit
       :n "q"   #'quit-window)
 
@@ -1098,6 +1214,7 @@ workspace. Return the removed worktrees."
               (let ((branch (let ((default-directory dir))
                               (magit-get-current-branch))))
                 (my/agent--stop (append running (my/agent--buffers dir nil)))
+                (my/agent-history-archive dir)
                 (when workspace (+workspace-kill workspace))
                 (if (not (zerop (magit-call-git "worktree" "remove" dir)))
                     (push dir kept)
@@ -1450,6 +1567,7 @@ The task file stays in the main repo's task folder."
     ;; Tear down the watcher and leave the worktree before deleting its directory.
     (my/agent--stop (append (my/agent--session-buffers dir)
                             (my/agent--buffers dir nil)))
+    (my/agent-history-archive dir)
     (when-let* ((tree (and (featurep 'treemacs) (treemacs-get-local-buffer))))
       (kill-buffer tree))
     (+workspace-switch next t)
@@ -1515,4 +1633,5 @@ Runs in the current project, so the agent can read its files."
        :desc "Scratch agent"             "s" #'my/agent-scratch
        :desc "Ask once"                  "a" #'my/ask
        :desc "Sessions dashboard"        "d" #'my/agent-dashboard
+       :desc "Conversation history"     "H" #'my/agent-history
        :desc "Jump to workspace"         "j" #'+workspace/switch-to))
