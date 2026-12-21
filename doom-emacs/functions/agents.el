@@ -61,19 +61,20 @@ backend is never resumed.")
   (funcall (or (alist-get my/agent-backend my/agent-backends)
                (user-error "Unknown agent backend %s" my/agent-backend))))
 
-;; agent-shell is unpinned. Everything here is its public integration API,
-;; except `agent-shell--start' (the only start taking a directory and a
-;; background flag) and the `agent-shell--state' fields read below: warn at
-;; load time when an upgrade removed one.
+;; Warn at load time if an agent-shell upgrade removes an integration API
+;; or a private entry point used here.
 (defconst my/agent-agent-shell-functions
   '(agent-shell--start
     agent-shell-buffers
     agent-shell-busy-submit-queue
+    agent-shell-fork
     agent-shell-insert
     agent-shell-permission-allow-always
     agent-shell-session-id
     agent-shell-status
-    agent-shell-subscribe-to)
+    agent-shell-subscribe-to
+    agent-shell-viewport--buffer
+    agent-shell-viewport--shell-buffer)
   "The agent-shell functions this file calls.")
 
 (defun my/agent-check-agent-shell ()
@@ -169,6 +170,19 @@ folder: its HEAD is detached at START-POINT. Return the worktree path."
 
 ;;; Agent buffers
 
+(defvar-local my/agent--side-chat nil
+  "Dashboard ID of the chat this shell was forked from, or nil.")
+
+(defun my/agent--side-chat-p (buffer-or-name &rest _)
+  "Return non-nil if BUFFER-OR-NAME is a side chat shell or viewport."
+  (when-let* ((buffer (get-buffer buffer-or-name)))
+    (with-current-buffer buffer
+      (or my/agent--side-chat
+          (when (derived-mode-p 'agent-shell-viewport-view-mode
+                                'agent-shell-viewport-edit-mode)
+            (when-let* ((shell (agent-shell-viewport--shell-buffer buffer)))
+              (buffer-local-value 'my/agent--side-chat shell)))))))
+
 (defun my/agent--live-p (buffer)
   "Non-nil if the agent of agent-shell BUFFER is starting or running.
 Not once its shell failed (e.g. a resume was refused) or its process died."
@@ -179,28 +193,51 @@ Not once its shell failed (e.g. a resume was refused) or its process died."
                                       '(:client :process))))
          (or (null process) (process-live-p process)))))
 
-(defun my/agent--buffers (dir live)
-  "Return the agent-shell buffers rooted at DIR that are LIVE, or exited."
+(defun my/agent--buffers (dir live &optional include-side-chats)
+  "Return the agent buffers in DIR that are LIVE, or exited.
+Omit side chats unless INCLUDE-SIDE-CHATS is non-nil."
   (when (featurep 'agent-shell)
     (let ((target (file-name-as-directory (file-truename dir))))
       (seq-filter
        (lambda (buf)
-         (and (eq (not live) (not (my/agent--live-p buf)))
+         (and (or include-side-chats
+                  (not (buffer-local-value 'my/agent--side-chat buf)))
+              (eq (not live) (not (my/agent--live-p buf)))
               (string= (file-name-as-directory
                         (file-truename (buffer-local-value 'default-directory buf)))
                        target)))
        (agent-shell-buffers)))))
 
 (defun my/agent--session-buffers (dir)
-  "Return the live agent buffers rooted at DIR."
+  "Return the live workspace agent buffers rooted at DIR."
   (my/agent--buffers dir t))
 
 (defun my/agent--panel-buffer-p (buffer)
   "Non-nil if BUFFER belongs in a panel: an agent, a file tree or the dashboard."
   (with-current-buffer buffer
-    (derived-mode-p 'agent-shell-mode 'agent-shell-viewport-view-mode
-                    'agent-shell-viewport-edit-mode 'treemacs-mode
-                    'my/agent-dashboard-mode)))
+    (and (derived-mode-p 'agent-shell-mode 'agent-shell-viewport-view-mode
+                         'agent-shell-viewport-edit-mode 'treemacs-mode
+                         'my/agent-dashboard-mode)
+         (not (my/agent--side-chat-p buffer)))))
+
+(defun my/agent--display-side-chat (buffer alist)
+  "Display side chat BUFFER in an editor window using ALIST."
+  (let* ((windows (seq-remove (lambda (win)
+                                (or (window-parameter win 'window-side)
+                                    (window-dedicated-p win)))
+                              (window-list nil 'nomini)))
+         (visible (get-buffer-window buffer))
+         (window (if (memq visible windows) visible (car windows))))
+    (when window
+      (with-selected-window window
+        (display-buffer-same-window buffer alist)))))
+
+(add-to-list 'display-buffer-alist
+             '(my/agent--side-chat-p
+               (my/agent--display-side-chat display-buffer-pop-up-window)
+               (window-width . nil)
+               (preserve-size . nil)
+               (dedicated . nil)))
 
 (defun my/agent--display-in-file-window (buffer alist)
   "From a dedicated panel, display BUFFER in an existing editor window."
@@ -219,7 +256,7 @@ Not once its shell failed (e.g. a resume was refused) or its process died."
                   (ensure-list (car display-buffer-base-action)))))
 
 (defun my/agent--show-agent (buffer)
-  "Show agent BUFFER in its panel, without selecting it; return the window."
+  "Show agent BUFFER without selecting it; return the window."
   (save-selected-window
     (display-buffer buffer agent-shell-display-action)))
 
@@ -255,6 +292,46 @@ Not once its shell failed (e.g. a resume was refused) or its process died."
     (- (float-time) since)))
 
 ;;;; Conversations
+
+(defun my/agent-btw ()
+  "Open a side chat in the editor area, or choose among existing ones.
+A new side chat forks the current chat or the workspace's agent."
+  (interactive)
+  (require 'agent-shell)
+  (let* ((current-chat (when (derived-mode-p 'agent-shell-mode
+                                             'agent-shell-viewport-view-mode
+                                             'agent-shell-viewport-edit-mode)
+                         (current-buffer)))
+         (dir (if current-chat
+                  (buffer-local-value 'default-directory
+                                      (or (agent-shell-viewport--shell-buffer current-chat)
+                                          current-chat))
+                (my/agent--current-dir)))
+         (chats (mapcar (lambda (buf) (cons (buffer-name buf) buf))
+                        (seq-filter #'my/agent--side-chat-p
+                                    (my/agent--buffers dir t t))))
+         (choice (when chats
+                   (let ((name (completing-read "By the way: "
+                                                (cons '("[New side chat]") chats)
+                                                nil t nil nil (caar chats))))
+                     (cdr (assoc name chats))))))
+    (if choice
+        (progn
+          (unless (my/agent--live-p choice)
+            (user-error "That side chat is no longer running"))
+          (select-window
+           (my/agent--show-agent
+            (or (agent-shell-viewport--buffer :shell-buffer choice :existing-only t)
+                choice))))
+      (let* ((source (or current-chat
+                         (car (my/agent--session-buffers dir))
+                         (user-error "No agent running here; start one with SPC j r")))
+             (parent (my/agent--dashboard-buffer-id
+                      (or (agent-shell-viewport--shell-buffer source) source)))
+             (agent-shell-mode-hook
+              (cons (lambda () (setq my/agent--side-chat parent)) agent-shell-mode-hook)))
+        (with-current-buffer source
+          (agent-shell-fork))))))
 
 ;; Resuming the latest conversation takes the newest in the directory,
 ;; wherever it ran: a chat opened in a terminal there, or one picked in
@@ -538,6 +615,12 @@ worktree."
                        (live (agent-shell-status :shell-buffer buf))
                        (t 'exited)))
          (activity (and live (agent-shell-last-activity-time :shell-buffer buf)))
+         (side-chat (and buf (buffer-local-value 'my/agent--side-chat buf)))
+         (parent (if (stringp side-chat) side-chat
+                   ;; Side chats already open at reload only have a flag.
+                   (when-let* ((side-chat)
+                               (main (car (my/agent--session-buffers dir))))
+                     (my/agent--dashboard-buffer-id main))))
          (idle (when (eq status 'ready)
                  (let ((since (buffer-local-value 'my/agent--status-since buf)))
                    (when (or since activity)
@@ -547,7 +630,10 @@ worktree."
                          (idle idle)
                          (t 1.0e+INF))))
     (list (cons dir buf)
-          (vector (propertize (if pinned "*" " ") 'my/agent-workspace workspace)
+          (vector (propertize (if pinned "*" " ")
+                              'my/agent-workspace workspace
+                              'my/agent-row-key (and buf (my/agent--dashboard-buffer-id buf))
+                              'my/agent-parent-key parent)
                   (my/agent--dashboard-workspace-label workspace dir)
                   (my/agent--dashboard-status (symbol-name status))
                   (propertize (cond ((null idle) " ")
@@ -555,7 +641,10 @@ worktree."
                                     (t (format "%dh" (/ idle 3600))))
                               'my/agent-idle-order sort-key)
                   "Local"
-                  (if buf (buffer-name buf) (abbreviate-file-name dir))))))
+                  (cond ((null buf) (abbreviate-file-name dir))
+                        (side-chat
+                         (concat "By the way: " (buffer-name buf)))
+                        (t (buffer-name buf)))))))
 
 (defun my/agent--dashboard-status (status)
   "Return the dashboard label for the STATUS string."
@@ -576,11 +665,12 @@ worktree."
         (vector (get-text-property 0 'my/agent-workspace (aref cols 0))
                 (substring-no-properties (aref cols 1))
                 (substring-no-properties (aref cols 2))
-                (when buf (buffer-name buf))
+                (when buf (substring-no-properties (aref cols 5)))
                 (substring-no-properties idle)
                 (get-text-property 0 'my/agent-idle-order idle)
                 (when (and buf (fboundp 'my/agent--dashboard-buffer-id))
-                  (my/agent--dashboard-buffer-id buf)))))
+                  (my/agent--dashboard-buffer-id buf))
+                (get-text-property 0 'my/agent-parent-key (aref cols 0)))))
     (my/agent--dashboard-entries)))
 
 (defconst my/agent--server-terminal-script
@@ -634,7 +724,11 @@ docker exec -it -e TERM=xterm-256color -e \"DOOM_AGENT_CLIENT=$client_dir\" -u u
                            `[,(or 'nil (pred stringp)) ,(pred stringp)
                              ,(pred stringp) ,(or 'nil (pred stringp))
                              ,(pred stringp) ,(pred numberp)
-                             ,(or 'nil (pred stringp))]) t)))
+                             ,(or 'nil (pred stringp))]
+                           `[,(or 'nil (pred stringp)) ,(pred stringp)
+                             ,(pred stringp) ,(or 'nil (pred stringp))
+                             ,(pred stringp) ,(pred numberp)
+                             ,(or 'nil (pred stringp)) ,(or 'nil (pred stringp))]) t)))
                   rows))
       (error "Invalid agent snapshot"))
     rows))
@@ -707,7 +801,7 @@ docker exec -it -e TERM=xterm-256color -e \"DOOM_AGENT_CLIENT=$client_dir\" -u u
 (defun my/agent--dashboard-all-entries ()
   "Return local rows followed by the server section and its snapshot rows."
   (append
-   (my/agent--dashboard-entries)
+   (my/agent--dashboard-group (my/agent--dashboard-entries))
    (when my/agent-dashboard-server-host
      (cons
       (list 'server-heading
@@ -719,16 +813,43 @@ docker exec -it -e TERM=xterm-256color -e \"DOOM_AGENT_CLIENT=$client_dir\" -u u
                                   (_ "")))
                     "" "" "" ""))
       (when (consp my/agent--server-snapshot)
-        (mapcar
-         (lambda (row)
-           (seq-let (workspace label status agent idle sort-key id) row
-             (list (list 'server workspace (or id (unless workspace agent)))
-                   (vector " " (replace-regexp-in-string "[\r\n]" " " (or workspace label))
-                           (my/agent--dashboard-status status)
-                           (propertize (or idle " ") 'my/agent-idle-order (or sort-key 1.0e+INF))
-                           (propertize my/agent-dashboard-server-host 'my/agent-server-id id)
-                           (replace-regexp-in-string "[\r\n]" " " (or agent ""))))))
-         my/agent--server-snapshot))))))
+        (my/agent--dashboard-group
+         (mapcar
+          (lambda (row)
+            (seq-let (workspace label status agent idle sort-key id parent) row
+              (list (list 'server workspace (or id (unless workspace agent)))
+                    (vector (propertize " " 'my/agent-row-key id 'my/agent-parent-key parent)
+                            (replace-regexp-in-string "[\r\n]" " " (or workspace label))
+                            (my/agent--dashboard-status status)
+                            (propertize (or idle " ") 'my/agent-idle-order (or sort-key 1.0e+INF))
+                            (propertize my/agent-dashboard-server-host 'my/agent-server-id id)
+                            (replace-regexp-in-string "[\r\n]" " " (or agent ""))))))
+          my/agent--server-snapshot)))))))
+
+(defun my/agent--dashboard-group (rows)
+  "Annotate ROWS with their ancestry for printing and sorting."
+  (let* ((by-key (make-hash-table :test #'equal))
+         (nodes (cl-loop for row in rows
+                         for index from 0
+                         for cols = (copy-sequence (cadr row))
+                         for node = (cons index cols)
+                         for key = (get-text-property 0 'my/agent-row-key (aref cols 0))
+                         when key do (puthash key node by-key)
+                         collect node)))
+    (cl-loop for row in rows
+             for node in nodes
+             for cols = (cadr row)
+             for path = (list node)
+             for parent = (get-text-property 0 'my/agent-parent-key (aref cols 0))
+             do (while-let ((ancestor (gethash parent by-key))
+                            ((not (memq ancestor path))))
+                  (push ancestor path)
+                  (setq parent (get-text-property 0 'my/agent-parent-key (aref (cdr ancestor) 0))))
+             do (aset cols 0 (propertize (aref cols 0) 'my/agent-row-path path))
+             when (cdr path)
+             do (aset cols 1 (concat (make-string (* 2 (1- (length path))) ?\s) "↳ By the way"))
+             and do (aset cols 5 (string-remove-prefix "By the way: " (aref cols 5)))))
+  rows)
 
 (defun my/agent--dashboard-section (id)
   "Return the display order of the section containing ID."
@@ -744,7 +865,18 @@ docker exec -it -e TERM=xterm-256color -e \"DOOM_AGENT_CLIENT=$client_dir\" -u u
      ((/= section-a section-b)
       (if (cdr tabulated-list-sort-key) (> section-a section-b) (< section-a section-b)))
      ((eq (car a) 'server-heading) nil)
-     (t (my/agent--dashboard-columns-less-p column (cadr a) (cadr b))))))
+     (t
+      (let ((path-a (get-text-property 0 'my/agent-row-path (aref (cadr a) 0)))
+            (path-b (get-text-property 0 'my/agent-row-path (aref (cadr b) 0)))
+            (reverse (cdr tabulated-list-sort-key)))
+        (while (and path-a path-b (eq (car path-a) (car path-b)))
+          (setq path-a (cdr path-a) path-b (cdr path-b)))
+        (cond
+         ((not path-a) (and path-b (not reverse)))
+         ((not path-b) reverse)
+         ((my/agent--dashboard-columns-less-p column (cdar path-a) (cdar path-b)) t)
+         ((my/agent--dashboard-columns-less-p column (cdar path-b) (cdar path-a)) nil)
+         (t (if reverse (> (caar path-a) (caar path-b)) (< (caar path-a) (caar path-b))))))))))
 
 (defun my/agent--dashboard-columns-less-p (column cols-a cols-b)
   "Compare COLS-A and COLS-B by COLUMN, keeping pinned rows first."
@@ -769,9 +901,13 @@ docker exec -it -e TERM=xterm-256color -e \"DOOM_AGENT_CLIENT=$client_dir\" -u u
           (put-text-property (1- (point)) (point) 'line-spacing 0.4))
         (insert (propertize (concat " " (aref columns 1) "\n") 'face 'bold
                             'tabulated-list-id id)))
-    (when-let* (((and (not (bobp)) (not (equal (aref columns 0) "*"))))
+    (when-let* (((and (not (bobp))
+                      (not (cdr (get-text-property 0 'my/agent-row-path (aref columns 0))))
+                      (not (equal (aref columns 0) "*"))))
                 (previous (tabulated-list-get-entry (1- (point))))
-                ((equal (aref previous 0) "*")))
+                (root (or (cdar (get-text-property 0 'my/agent-row-path (aref previous 0)))
+                          previous))
+                ((equal (aref root 0) "*")))
       (put-text-property (1- (point)) (point) 'line-spacing 0.4))
     (tabulated-list-print-entry id columns)))
 
@@ -864,14 +1000,11 @@ docker exec -it -e TERM=xterm-256color -e \"DOOM_AGENT_CLIENT=$client_dir\" -u u
   (if (eq (car-safe (tabulated-list-get-id)) 'server)
       (my/agent--server-visit (cadr (tabulated-list-get-id)))
     (pcase-let ((`(,dir . ,buf) (my/agent--dashboard-local-id)))
-      (if-let* ((name (my/agent--workspace-for dir)))
-          (progn
-            (+workspace-switch name)
-            (my/agent--ensure-layout)
-            (when-let* ((win (and buf (get-buffer-window buf))))
-              (select-window win)))
-        (when buf
-          (select-window (my/agent--show-agent buf)))))))
+      (when-let* ((name (my/agent--workspace-for dir)))
+        (+workspace-switch name)
+        (my/agent--ensure-layout))
+      (when buf
+        (select-window (my/agent--show-agent buf))))))
 
 (defun my/agent-dashboard-toggle-pin ()
   "Pin or unpin the dashboard row at point."
@@ -1127,8 +1260,8 @@ More than the 2 h after which an idle `watch-pr' ends by itself.")
 
 (defun my/agent--discard (path workspace)
   "Undo a failed `my/agent-task-start': its agent, WORKSPACE and worktree PATH."
-  (my/agent--stop (append (my/agent--buffers path t)
-                          (my/agent--buffers path nil)))
+  (my/agent--stop (append (my/agent--buffers path t t)
+                          (my/agent--buffers path nil t)))
   (when (+workspace-exists-p workspace)
     (+workspace-kill workspace))
   (magit-call-git "worktree" "remove" "--force" path))
@@ -1204,8 +1337,11 @@ workspace. Return the removed worktrees."
     (dolist (line (magit-git-lines "worktree" "list" "--porcelain"))
       (when (string-prefix-p prefix line)
         (let* ((dir (file-name-as-directory (substring line 9)))
-               (running (my/agent--session-buffers dir))
-               (idle (and running (my/agent--idle-seconds dir)))
+               (running (my/agent--buffers dir t t))
+               (idle (unless (seq-some (lambda (buf)
+                                         (buffer-local-value 'my/agent--side-chat buf))
+                                       running)
+                       (my/agent--idle-seconds dir)))
                (workspace (my/agent--workspace-for dir)))
           (when (or (not running)
                     (and idle (> idle (* 3600 my/agent-dispatch-idle-hours))))
@@ -1213,7 +1349,7 @@ workspace. Return the removed worktrees."
                 (push dir kept)
               (let ((branch (let ((default-directory dir))
                               (magit-get-current-branch))))
-                (my/agent--stop (append running (my/agent--buffers dir nil)))
+                (my/agent--stop (append running (my/agent--buffers dir nil t)))
                 (my/agent-history-archive dir)
                 (when workspace (+workspace-kill workspace))
                 (if (not (zerop (magit-call-git "worktree" "remove" dir)))
@@ -1565,8 +1701,8 @@ The task file stays in the main repo's task folder."
                            (t ""))))
       (user-error "Cancelled"))
     ;; Tear down the watcher and leave the worktree before deleting its directory.
-    (my/agent--stop (append (my/agent--session-buffers dir)
-                            (my/agent--buffers dir nil)))
+    (my/agent--stop (append (my/agent--buffers dir t t)
+                            (my/agent--buffers dir nil t)))
     (my/agent-history-archive dir)
     (when-let* ((tree (and (featurep 'treemacs) (treemacs-get-local-buffer))))
       (kill-buffer tree))
@@ -1627,6 +1763,7 @@ Runs in the current project, so the agent can read its files."
        :desc "Zoom window (toggle)"      "z" #'my/zoom-toggle
        :desc "Resume or restart agent"   "r" #'my/agent-resume
        :desc "Resume all agents"         "R" #'my/agent-resume-all
+       :desc "By the way"                "b" #'my/agent-btw
        :desc "Pick a past conversation"  "p" #'my/agent-pick
        :desc "Repo home (questions)"     "h" #'my/agent-home
        :desc "Clean up dispatched tasks" "c" #'my/agent-dispatch-cleanup
