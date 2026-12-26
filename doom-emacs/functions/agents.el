@@ -354,6 +354,7 @@ conversation recorded before."
   (dolist (persp (delq nil (persp-persps)))
     (when-let* ((dir (persp-parameter 'my/agent-dir persp))
                 (conversation (my/agent--running-conversation dir)))
+      (set-persp-parameter 'my/agent-dashboard-cleared nil persp)
       (set-persp-parameter 'my/agent-conversation conversation persp))))
 
 (add-hook 'persp-before-save-state-to-file-functions
@@ -1035,6 +1036,8 @@ docker exec -it -e TERM=xterm-256color -e \"DOOM_AGENT_CLIENT=$client_dir\" -u u
       (my/agent--stop (list buf))
       (my/agent-dashboard-refresh))))
 
+(declare-function my/session-save-quietly "sessions")
+
 (defun my/agent--clear (buf workspace)
   "Clear exited agent BUF, or stop and clear it if idle, in WORKSPACE."
   (let ((persp (and workspace (persp-get-by-name workspace))))
@@ -1055,7 +1058,8 @@ docker exec -it -e TERM=xterm-256color -e \"DOOM_AGENT_CLIENT=$client_dir\" -u u
       (with-current-buffer buf
         (setq my/agent-dashboard-cleared t)))
     (when persp
-      (set-persp-parameter 'my/agent-dashboard-cleared t persp))))
+      (set-persp-parameter 'my/agent-dashboard-cleared t persp)
+      (my/session-save-quietly))))
 
 (defun my/agent--clear-server-buffer (id)
   "Clear the agent identified by ID, checking its current state on the worker."
@@ -1568,9 +1572,14 @@ Unlike SPC w m m, this also works from side windows such as the agent."
 
 (add-hook 'persp-before-deactivate-functions #'my/zoom-end-h)
 
+(defun my/agent--restore-p (workspace dir)
+  "Non-nil if WORKSPACE needs its agent in DIR restored."
+  (and (not (persp-parameter 'my/agent-dashboard-cleared
+                             (persp-get-by-name workspace)))
+       (not (my/agent--session-buffers dir))))
+
 (defun my/agent-resume-all ()
-  "Continue the agent in every task and repo home workspace, with its panels.
-Runs after a session restore. The scratch workspace is skipped."
+  "Restore task and repo home workspace panels and resume uncleared agents."
   (interactive)
   (let ((origin (+workspace-current-name))
         started skipped)
@@ -1580,7 +1589,7 @@ Runs after a session restore. The scratch workspace is skipped."
         (+workspace-switch name)
         (condition-case nil
             (progn
-              (unless (my/agent--session-buffers dir)
+              (when (my/agent--restore-p name dir)
                 (my/agent--launch dir (my/agent--conversation dir name))
                 (push (cons name dir) started))
               (my/agent--ensure-layout))
@@ -1717,6 +1726,8 @@ The task file stays in the main repo's task folder."
            (deleted (and merged branch
                          (equal head (magit-rev-parse (concat "refs/heads/" branch)))
                          (zerop (magit-call-git "branch" "-D" branch)))))
+      (my/session-save-quietly)
+      (my/agent--dashboard-redraw)
       (message "Task %s finished%s" workspace
                (if (and branch (not deleted)) (format "; kept branch %s" branch) "")))))
 

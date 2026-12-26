@@ -25,7 +25,7 @@ The delay lets the dashboard draw first, so it doesn't cover the session."
           (dolist (name (+workspace-list-names))
             (when-let* ((dir (my/agent--workspace-dir name))
                         ((file-directory-p dir))
-                        ((not (my/agent--session-buffers dir))))
+                        ((my/agent--restore-p name dir)))
               (condition-case launch-error
                   (let ((buf (my/agent--launch dir (my/agent--conversation dir name) t)))
                     (persp-add-buffer buf (persp-get-by-name name) nil nil))
