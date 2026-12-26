@@ -171,7 +171,7 @@ folder: its HEAD is detached at START-POINT. Return the worktree path."
 ;;; Agent buffers
 
 (defvar-local my/agent--side-chat nil
-  "Dashboard ID of the chat this shell was forked from, or nil.")
+  "Dashboard ID of the parent chat, `codex' for a Codex side chat, or nil.")
 
 (defun my/agent--side-chat-p (buffer-or-name &rest _)
   "Return non-nil if BUFFER-OR-NAME is a side chat shell or viewport."
@@ -332,6 +332,30 @@ A new side chat forks the current chat or the workspace's agent."
               (cons (lambda () (setq my/agent--side-chat parent)) agent-shell-mode-hook)))
         (with-current-buffer source
           (agent-shell-fork))))))
+
+(defun my/agent-codex ()
+  "Open or return to a Codex side chat for the current checkout."
+  (interactive)
+  (require 'agent-shell)
+  (require 'agent-shell-openai)
+  (let* ((dir (my/agent--current-dir))
+         (buf (or (seq-find (lambda (buf)
+                              (eq (buffer-local-value 'my/agent--side-chat buf)
+                                  'codex))
+                            (my/agent--buffers dir t t))
+                  (let ((shell (agent-shell--start
+                                :config (agent-shell-openai-make-codex-config)
+                                :cwd dir
+                                :no-focus t
+                                :new-session t
+                                :session-strategy 'new)))
+                    (with-current-buffer shell
+                      (setq my/agent--side-chat 'codex))
+                    shell))))
+    (select-window
+     (my/agent--show-agent
+      (or (agent-shell-viewport--buffer :shell-buffer buf :existing-only t)
+          buf)))))
 
 ;; Resuming the latest conversation takes the newest in the directory,
 ;; wherever it ran: a chat opened in a terminal there, or one picked in
@@ -1775,6 +1799,7 @@ Runs in the current project, so the agent can read its files."
        :desc "Resume or restart agent"   "r" #'my/agent-resume
        :desc "Resume all agents"         "R" #'my/agent-resume-all
        :desc "By the way"                "b" #'my/agent-btw
+       :desc "Codex chat"                "C" #'my/agent-codex
        :desc "Pick a past conversation"  "p" #'my/agent-pick
        :desc "Repo home (questions)"     "h" #'my/agent-home
        :desc "Clean up dispatched tasks" "c" #'my/agent-dispatch-cleanup
