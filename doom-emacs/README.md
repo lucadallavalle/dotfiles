@@ -3,6 +3,14 @@
 One task = one git branch + one worktree + one Doom workspace + one agent.
 Agents talk ACP through [agent-shell](https://github.com/xenodium/agent-shell). `my/agent-backend` picks the agent (`opencode`; `claude-code` needs `claude-agent-acp`).
 
+For Codex chats, install the ACP adapter on each workstation (`./install` only links the config):
+
+```sh
+pnpm add -g @agentclientprotocol/codex-acp@2.18.0
+```
+
+The adapter bundles a compatible Codex CLI and reuses your `codex login`. Emacs must have `codex-acp` on its `exec-path`.
+
 ## Files
 
 - `config.el`: agent-shell setup, Magit worktree section, loads everything in `functions/`.
@@ -27,6 +35,7 @@ Agents talk ACP through [agent-shell](https://github.com/xenodium/agent-shell). 
 | `SPC j p` | Pick an earlier conversation (stops the running agent)        |
 | `SPC j h` | Workspace + agent on the main checkout, for questions         |
 | `SPC j c` | Remove finished dispatched tasks in this repo (see Dispatch)  |
+| `SPC j C` | Open or return to a Codex chat for this checkout              |
 | `SPC j s` | Scratch agent in `~/scratch`                                  |
 | `SPC j a` | One-off question, no session                                  |
 | `SPC j d` | Toggle the sessions dashboard                                 |
